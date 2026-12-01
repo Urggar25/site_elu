@@ -1134,6 +1134,7 @@ function normalizeDocuments(items, folders = []) {
       folderId: folderIds.has(item.folderId) ? item.folderId : "",
       category: String(item.category || "").trim(),
       description: String(item.description || item.notes || "").trim(),
+      spreadsheetFile: normalizeStoredFile(item.spreadsheetFile, "application/octet-stream"),
       pdfFile: normalizeStoredFile(pdfFile, "application/pdf"),
       wordFile: normalizeStoredFile(wordFile, "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
       version: String(item.version || "1.0").trim(),
@@ -1141,7 +1142,7 @@ function normalizeDocuments(items, folders = []) {
       createdAt: item.createdAt || now,
       updatedAt: item.updatedAt || item.createdAt || now
     };
-  }).filter((item) => item.title && (item.pdfFile?.fileData || item.wordFile?.fileData));
+  }).filter((item) => item.title && (item.pdfFile?.fileData || item.wordFile?.fileData || item.spreadsheetFile?.fileData));
 }
 
 function normalizeStoredFile(file, defaultMimeType) {
@@ -1553,7 +1554,7 @@ async function loadAdminStateFromApi(showLoading = false) {
     if (data.state) {
       adminApiLoaded = true;
       adminStateVersion = String(data.version || adminStateVersion);
-      const hasRemoteData = ["localContacts", "teamTasks", "permanenceRequests", "templates", "deathCases", "specialLetters", "addons", "activityLog"].some((key) => Array.isArray(data.state[key]) && data.state[key].length);
+      const hasRemoteData = ["localContacts", "teamTasks", "permanenceRequests", "templates", "deathCases", "specialLetters", "addons", "activityLog", "documents", "documentFolders"].some((key) => Array.isArray(data.state[key]) && data.state[key].length);
       if (!hasRemoteData) {
         adminSyncStatus = "synced";
         adminSyncMessage = "Base initialisee.";
@@ -2504,6 +2505,7 @@ function renderAdmin() {
     <div id="admin-view">${renderAdminView()}</div>
   </section>`;
   mountDocumentPdfPreview();
+  mountSpreadsheetEditor();
   if (activeAdminSection === "saved-contact-searches") {
     hydrateSavedContactStats(document.querySelector("#admin-view .saved-contact-searches"));
     refreshSavedListBuilder(document.querySelector("[data-saved-list-builder]"));
@@ -6267,7 +6269,7 @@ function renderDocumentsAdmin() {
       <aside class="document-tree-panel">
         <div class="document-tree-head"><h3>Arborescence</h3><div><button type="button" data-document-folder-toggle aria-label="Creer un dossier">${docIcon("folderPlus")}</button><button type="button" data-document-folder-edit-current aria-label="Modifier le dossier">${docIcon("edit")}</button><button type="button" data-document-folder-delete-current aria-label="Supprimer le dossier">${docIcon("trash")}</button></div></div>
         <div class="document-tree">${renderDocumentTree()}</div>
-        <div class="document-mini-list"><h4>Documents</h4>${documents.map((doc) => `<button class="${selectedDocumentId === doc.id ? "is-active" : ""}" type="button" data-document-open="${attr(doc.id)}"><span class="document-file-badge pdf">PDF</span><strong>${text(doc.title)}</strong><small>${text(documentFileName(doc, "pdf"))}${doc.wordFile ? " · Word associe" : ""}</small></button>`).join("") || empty("Aucun document dans ce dossier.")}</div>
+        <div class="document-mini-list"><h4>Documents</h4>${documents.map((doc) => `<button class="${selectedDocumentId === doc.id ? "is-active" : ""}" type="button" data-document-open="${attr(doc.id)}"><span class="document-file-badge ${doc.spreadsheetFile ? "word" : "pdf"}">${doc.spreadsheetFile ? spreadsheetType(doc.spreadsheetFile).toUpperCase() : "PDF"}</span><strong>${text(doc.title)}</strong><small>${text(doc.spreadsheetFile?.fileName || documentFileName(doc, "pdf"))}${doc.wordFile ? " · Word associe" : ""}</small></button>`).join("") || empty("Aucun document dans ce dossier.")}</div>
         <section class="document-storage-card">
           <div><strong>${docIcon("cloud")} Stockage utilise</strong><span>${text(formatFileSize(documentStorageUsed()))}</span></div>
           <i style="--storage:${Math.min(100, documentStorageUsed() / (20 * 1024 * 1024) * 100).toFixed(1)}%"></i>
@@ -6337,7 +6339,8 @@ function renderDocumentCreateForm() {
   return `<form class="document-inline-form" data-document-create enctype="multipart/form-data">
     <h3>Ajouter un document</h3>
     <div class="form-grid"><label>Nom du document<input name="title" placeholder="Nom affiche dans la base" /></label><label>Dossier<select name="folderId"><option value="">Sans dossier</option>${documentFolders().map((folder) => `<option value="${attr(folder.id)}" ${selectedDocumentFolderId === folder.id ? "selected" : ""}>${text(folder.name)}</option>`).join("")}</select></label></div>
-    <label>Fichier PDF a afficher<input name="pdfFile" type="file" accept=".pdf,application/pdf" required /><small>Seuls les PDF sont affiches directement sur le site.</small></label>
+    <label>Fichier PDF a afficher<input name="pdfFile" type="file" accept=".pdf,application/pdf" /><small>PDF ou tableur ci-dessous.</small></label>
+    <label>Tableur Excel ou CSV<input name="spreadsheetFile" type="file" accept=".xlsx,.csv" /><small>Modifiable en ligne (à la place du PDF).</small></label>
     <label>Fichier Word associe<input name="wordFile" type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" /><small>Optionnel, disponible au telechargement.</small></label>
     <label>Description<textarea name="description" placeholder="Notes internes ou contexte du document"></textarea></label>
     <div class="form-actions"><button class="primary-action compact" type="submit">Ajouter en base</button><button class="secondary-action compact" type="button" data-document-create-cancel>Annuler</button></div>
@@ -6345,6 +6348,7 @@ function renderDocumentCreateForm() {
 }
 
 function renderDocumentPreview(doc) {
+  if (doc.spreadsheetFile) return renderSpreadsheetPreview(doc);
   const pdf = doc.pdfFile;
   return `<section class="document-preview-card">
     <header>
@@ -6383,6 +6387,7 @@ function renderDocumentEditForm(doc) {
 }
 
 function renderDocumentInfo(doc) {
+  if (doc.spreadsheetFile) return renderSpreadsheetInfo(doc);
   const pdf = doc.pdfFile;
   const word = doc.wordFile;
   return `<section class="document-info-card">
@@ -6430,7 +6435,7 @@ function documentFileName(doc, type = "pdf") {
 }
 
 function documentStorageUsed() {
-  return documentList().reduce((sum, doc) => sum + (doc.pdfFile?.size || 0) + (doc.wordFile?.size || 0), 0);
+  return documentList().reduce((sum, doc) => sum + (doc.pdfFile?.size || 0) + (doc.wordFile?.size || 0) + (doc.spreadsheetFile?.size || 0), 0);
 }
 
 function formatFileSize(bytes = 0) {
@@ -8462,9 +8467,15 @@ function deleteDocumentFolder(id) {
 
 async function createDocument(form) {
   const data = new FormData(form);
+  const spreadsheetInput = data.get("spreadsheetFile");
+  if (spreadsheetInput?.name) {
+    if (data.get("pdfFile")?.name || data.get("wordFile")?.name) return showToast("Importez le tableur séparément du PDF/Word.");
+    try { await createSpreadsheetDocument(form, data, spreadsheetInput); } catch (error) { showToast(error.message || "Import impossible."); }
+    return;
+  }
   const pdfInput = data.get("pdfFile");
   if (!pdfInput || !pdfInput.name) {
-    showToast("Ajoutez un fichier PDF.");
+    showToast("Ajoutez un fichier PDF, XLSX ou CSV.");
     return;
   }
   const now = new Date().toISOString();
