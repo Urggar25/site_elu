@@ -20,7 +20,7 @@ function spreadsheetCsv(source, delimiter) {
   return rows;
 }
 function spreadsheetCsvEncode(rows, delimiter) {
-  return "\uFEFF"+rows.map(row=>Array.from(row,v=>'"'+String(v??"").replace(/"/g,'""')+'"').join(delimiter)).join("\r\n");
+  return "\uFEFF"+Array.from(rows,row=>Array.from(row||[],v=>'"'+String(v??"").replace(/"/g,'""')+'"').join(delimiter)).join("\r\n");
 }
 function spreadsheetXml(bytes) {
   if(!bytes)throw Error("Classeur incomplet.");
@@ -38,7 +38,8 @@ async function spreadsheetRead(file) {
   if(type==="csv"){
     let source;
     try{source=new TextDecoder("utf-8",{fatal:true}).decode(bytes);}catch{source=new TextDecoder("windows-1252").decode(bytes);}
-    const options=[";",",","\t"].map(delimiter=>({delimiter,rows:spreadsheetCsv(source,delimiter)}));
+    const options=[";",",","\t"].flatMap(delimiter=>{try{return [{delimiter,rows:spreadsheetCsv(source,delimiter)}];}catch{return [];}});
+    if(!options.length)throw Error("CSV illisible.");
     options.sort((a,b)=>b.rows[0].length-a.rows[0].length);
     const {delimiter,rows}=options[0];
     return {type,delimiter,sheets:[{name:"CSV",rows}],active:0,rowPage:0,colPage:0,dirty:false};
@@ -163,11 +164,11 @@ function spreadsheetRenderGrid(host,draft,id){
   const tabs=host.querySelector(".sheet-tabs");
   draft.sheets.forEach((s,i)=>{const b=document.createElement("button");b.type="button";b.textContent=s.name;b.classList.toggle("is-active",i===draft.active);b.onclick=()=>{draft.active=i;draft.rowPage=0;draft.colPage=0;spreadsheetRenderGrid(host,draft,id);};tabs.append(b);});
   const table=host.querySelector("table"),head=table.createTHead().insertRow();head.append(document.createElement("th"));
-  for(let c=startC;c<startC+12;c++){const th=document.createElement("th");th.textContent=spreadsheetColumn(c);head.append(th);}
+  for(let c=startC;c<Math.min(startC+12,16384);c++){const th=document.createElement("th");th.textContent=spreadsheetColumn(c);head.append(th);}
   const body=table.createTBody();
-  for(let r=startR;r<startR+40;r++){
+  for(let r=startR;r<Math.min(startR+40,1048576);r++){
     const tr=body.insertRow(),th=document.createElement("th");th.textContent=r+1;tr.append(th);
-    for(let c=startC;c<startC+12;c++){
+    for(let c=startC;c<Math.min(startC+12,16384);c++){
       const input=document.createElement("input");input.type="text";input.value=rows[r]?.[c]??"";input.setAttribute("aria-label",spreadsheetColumn(c)+(r+1));
       input.oninput=()=>{spreadsheetSet(draft,r,c,input.value);status();};
       input.onpaste=e=>{const value=e.clipboardData?.getData("text/plain");if(!value||!value.includes("\t")&&!/[\r\n]/.test(value))return;e.preventDefault();const lines=value.replace(/\r\n/g,"\n").replace(/\n$/,"").split("\n");if(lines.length>5000||lines.some(l=>l.split("\t").length>500))return showToast("Bloc trop volumineux.");lines.forEach((line,dr)=>line.split("\t").forEach((v,dc)=>{if(r+dr<1048576&&c+dc<16384)spreadsheetSet(draft,r+dr,c+dc,v);}));spreadsheetRenderGrid(host,draft,id);};
@@ -193,6 +194,7 @@ function spreadsheetRenderGrid(host,draft,id){
     draft.saving=true;status();host.querySelectorAll("input,button").forEach(el=>el.disabled=true);
     try{
       const stored=await spreadsheetSerialize(draft,current.spreadsheetFile);
+      if(documentList().find(d=>d.id===id)?.version!==draft.version)throw Error("Version modifiée entre-temps.");
       const previous={...adminState,documents:[...documentList()]};
       adminState.documents=documentList().map(d=>d.id===id?{...d,spreadsheetFile:stored,version:incrementVersion(d.version),updatedAt:stored.updatedAt}:d);
       const ok=await saveAdminStateToDatabaseOnly("modification tableur","document",current.title,previous);
