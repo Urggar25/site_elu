@@ -354,6 +354,18 @@ function siteContentTypes() {
   return Array.isArray(state.contentTypes) && state.contentTypes.length ? state.contentTypes : contentTypes;
 }
 
+function validDeathDate(value) {
+  const date = String(value || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return "";
+  const parsed = new Date(date + "T00:00:00Z");
+  return Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date ? "" : date;
+}
+
+function deathCaseDate(item = {}, deceased = null) {
+  const contact = deceased || (item.deceasedId ? contactById(item.deceasedId) : null);
+  return validDeathDate(item.deathDate) || validDeathDate(contact?.deathDateApprox) || "";
+}
+
 function normalizeAdminState(value) {
   const usedContactIds = new Set();
   const contactIdMap = new Map();
@@ -371,6 +383,7 @@ function normalizeAdminState(value) {
     ...item,
     id: item.id || crypto.randomUUID(),
     deceasedId: remapContactId(item.deceasedId),
+    deathDate: validDeathDate(item.deathDate) || validDeathDate(contacts.find((contact) => contact.id === remapContactId(item.deceasedId))?.deathDateApprox) || "",
     status: item.status || "ouvert",
     notes: item.notes || "",
     history: Array.isArray(item.history) ? item.history : [],
@@ -5154,7 +5167,7 @@ function deathRelationOptions() {
 
 function deathCaseSearchText(item = {}) {
   const deceased = contactById(item.deceasedId) || {};
-  return normalizeName([deathCaseName(item), deceased.birthName, deceased.usageName, item.deathDate, item.deathPlace, item.notes].join(" "));
+  return normalizeName([deathCaseName(item), deceased.birthName, deceased.usageName, deathCaseDate(item, deceased), item.deathPlace, item.notes].join(" "));
 }
 
 function deathListFilters() {
@@ -5175,7 +5188,7 @@ function filteredDeathCases() {
     .sort((a, b) => {
       if (filters.sort === "az") return deathCaseName(a).localeCompare(deathCaseName(b), "fr", { sensitivity: "base" });
       if (filters.sort === "za") return deathCaseName(b).localeCompare(deathCaseName(a), "fr", { sensitivity: "base" });
-      return String(b.deathDate || b.createdAt || "").localeCompare(String(a.deathDate || a.createdAt || ""));
+      return String(deathCaseDate(b) || b.createdAt || "").localeCompare(String(deathCaseDate(a) || a.createdAt || ""));
     });
 }
 
@@ -5320,7 +5333,7 @@ function renderDeathList() {
       <table class="death-table"><thead><tr><th>Date du deces</th><th>Nom de la personne</th><th>Nombre de courriers envoyes</th><th>Actions</th></tr></thead><tbody>
         ${pageCases.map((item) => {
           const deceased = contactById(item.deceasedId) || {};
-          return `<tr><td>${text(item.deathDate ? formatDate(item.deathDate) : "Non renseignee")}</td><td>${text(contactDisplayNameWithBirthName(deceased))}</td><td><span class="death-count-pill">${deathCaseRelatives(item).filter((relative) => relative.sentAt).length} courrier(s)</span></td><td><button class="secondary-action compact" type="button" data-open-death-case="${attr(item.id)}">Voir</button>${isAdmin() ? `<button class="secondary-action compact danger" type="button" data-delete-death-case="${attr(item.id)}">Supprimer</button>` : ""}</td></tr>`;
+          return `<tr><td>${text(deathCaseDate(item, deceased) ? formatDate(deathCaseDate(item, deceased)) : "Non renseignee")}</td><td>${text(contactDisplayNameWithBirthName(deceased))}</td><td><span class="death-count-pill">${deathCaseRelatives(item).filter((relative) => relative.sentAt).length} courrier(s)</span></td><td><button class="secondary-action compact" type="button" data-open-death-case="${attr(item.id)}">Voir</button>${isAdmin() ? `<button class="secondary-action compact danger" type="button" data-delete-death-case="${attr(item.id)}">Supprimer</button>` : ""}</td></tr>`;
         }).join("") || `<tr><td colspan="4">${empty("Aucun dossier.")}</td></tr>`}
       </tbody></table>
     </section>
@@ -5350,7 +5363,7 @@ function renderDeathCasePage(item) {
   return `<div class="death-admin death-case-page">
     <nav class="death-breadcrumb"><button type="button" data-back-death-list>Gestion des deces</button><span>›</span><strong>Dossier de ${text(deathCaseName(item))}</strong></nav>
     <header class="death-case-header">
-      <div><h2>Dossier de ${text(contactDisplayNameWithBirthName(deceased))} <span>Decede</span></h2><p>${text(contactSearchLine(deceased) || "Informations contact non renseignees")} · Decede le ${text(item.deathDate ? formatDate(item.deathDate) : "date non renseignee")} · ${sent} courrier(s) envoye(s)</p></div>
+      <div><h2>Dossier de ${text(contactDisplayNameWithBirthName(deceased))} <span>Decede</span></h2><p>${text(contactSearchLine(deceased) || "Informations contact non renseignees")} · Decede le ${text(deathCaseDate(item, deceased) ? formatDate(deathCaseDate(item, deceased)) : "date non renseignee")} · ${sent} courrier(s) envoye(s)</p></div>
       <div class="form-actions"><button class="secondary-action compact" type="button" data-open-contact="${attr(item.deceasedId)}">Voir la fiche du defunt</button><button class="secondary-action compact" type="button" data-back-death-list>Retour a la liste</button></div>
     </header>
     <div class="death-page-grid">
@@ -5366,13 +5379,13 @@ function renderDeathCasePage(item) {
         </section>
         <form class="death-edit-panel" data-death-case-update="${attr(item.id)}">
           <h3>Modifier le dossier</h3>
-          <div class="form-grid"><label>Date du deces<input name="deathDate" type="date" value="${attr(item.deathDate || "")}" /></label><label>Age au deces<input name="deathAge" value="${attr(item.deathAge || "")}" /></label><label>Lieu du deces<input name="deathPlace" value="${attr(item.deathPlace || "")}" /></label></div>
+          <div class="form-grid"><label>Date du deces<input name="deathDate" type="date" value="${attr(deathCaseDate(item, deceased))}" /></label><label>Age au deces<input name="deathAge" value="${attr(item.deathAge || "")}" /></label><label>Lieu du deces<input name="deathPlace" value="${attr(item.deathPlace || "")}" /></label></div>
           <label>Notes internes<textarea name="notes">${text(item.notes || "")}</textarea></label>
           <button class="primary-action compact" type="submit">Enregistrer les modifications</button>
         </form>
       </main>
       <aside class="death-side">
-        <section><h3>Informations du dossier</h3><dl><div><dt>Date du deces</dt><dd>${text(item.deathDate ? formatDate(item.deathDate) : "-")}</dd></div><div><dt>Age au deces</dt><dd>${text(item.deathAge || "-")}</dd></div><div><dt>Lieu du deces</dt><dd>${text(item.deathPlace || "-")}</dd></div><div><dt>Cree le</dt><dd>${text(item.createdAt ? formatDate(item.createdAt.slice(0, 10)) : "-")}</dd></div></dl></section>
+        <section><h3>Informations du dossier</h3><dl><div><dt>Date du deces</dt><dd>${text(deathCaseDate(item, deceased) ? formatDate(deathCaseDate(item, deceased)) : "-")}</dd></div><div><dt>Age au deces</dt><dd>${text(item.deathAge || "-")}</dd></div><div><dt>Lieu du deces</dt><dd>${text(item.deathPlace || "-")}</dd></div><div><dt>Cree le</dt><dd>${text(item.createdAt ? formatDate(item.createdAt.slice(0, 10)) : "-")}</dd></div></dl></section>
         <section><h3>Resume du dossier</h3><p>${sent} courriers envoyes</p><p>${answered} reponses recues</p><p>${waiting} en attente de reponse</p></section>
         <section><h3>Actions rapides</h3><button type="button" data-death-export="${attr(item.id)}">Exporter la liste des courriers</button>${isAdmin() ? `<button class="danger" type="button" data-delete-death-case="${attr(item.id)}">Supprimer ce dossier</button>` : ""}</section>
       </aside>
@@ -7449,9 +7462,12 @@ async function createDeathCase(form) {
   const data = new FormData(form);
   const contact = contactById(data.get("deceasedId"));
   if (!contact) return;
-  ensureDeathContactMetadata(contact, data.get("deathDate"));
+  const rawDate = String(data.get("deathDate") || "").trim();
+  const deathDate = validDeathDate(rawDate) || (!rawDate ? validDeathDate(contact.deathDateApprox) : "");
+  if (rawDate && !deathDate) { showToast("Date de décès invalide. Vérifiez le jour, le mois et l'année."); return; }
+  ensureDeathContactMetadata(contact, deathDate);
   const now = new Date().toISOString();
-  const item = { id: crypto.randomUUID(), deceasedId: contact.id, deathDate: data.get("deathDate"), deathAge: data.get("deathAge"), deathPlace: data.get("deathPlace"), notes: data.get("notes") || "", status: "ouvert", relatives: [], history: [], createdAt: now, updatedAt: now };
+  const item = { id: crypto.randomUUID(), deceasedId: contact.id, deathDate, deathAge: data.get("deathAge"), deathPlace: data.get("deathPlace"), notes: data.get("notes") || "", status: "ouvert", relatives: [], history: [], createdAt: now, updatedAt: now };
   adminState.deathCases.unshift(item);
   selectedDeathCaseId = item.id;
   adminFilters.deathCreateOpen = false;
@@ -7467,12 +7483,15 @@ async function updateDeathCase(caseId, form) {
   const deathCase = adminState.deathCases.find((item) => item.id === caseId);
   if (!deathCase) return;
   const data = new FormData(form);
-  deathCase.deathDate = data.get("deathDate") || "";
+  const rawDate = String(data.get("deathDate") || "").trim();
+  const contact = contactById(deathCase.deceasedId);
+  const deathDate = validDeathDate(rawDate) || (!rawDate ? deathCaseDate(deathCase, contact) : "");
+  if (rawDate && !deathDate) { showToast("Date de décès invalide. Vérifiez le jour, le mois et l'année."); return; }
+  deathCase.deathDate = deathDate;
   deathCase.deathAge = data.get("deathAge") || "";
   deathCase.deathPlace = data.get("deathPlace") || "";
   deathCase.notes = data.get("notes") || "";
   deathCase.updatedAt = new Date().toISOString();
-  const contact = contactById(deathCase.deceasedId);
   ensureDeathContactMetadata(contact, deathCase.deathDate);
   const updates = [adminEntityUpdate("deathCases", deathCase, { insertIfMissing: true })];
   if (contact) updates.push(adminEntityUpdate("localContacts", contact));
@@ -7532,7 +7551,7 @@ function deleteDeathRelation(label) {
 function deathTemplateData(deathCase, relative) {
   const deceased = contactById(deathCase.deceasedId) || {};
   const close = contactById(relative.contactId) || {};
-  return { date_du_jour: formatFullDate(new Date().toISOString().slice(0, 10)), civilite_proche: "Madame, Monsieur", prenom_proche: close.firstName || "", nom_proche: close.lastName || "", adresse_proche: contactAddress(close), prenom_defunt: deceased.firstName || "", nom_defunt: deceased.lastName || "", date_deces: deathCase.deathDate ? formatFullDate(deathCase.deathDate) : "date non renseignee" };
+  return { date_du_jour: formatFullDate(new Date().toISOString().slice(0, 10)), civilite_proche: "Madame, Monsieur", prenom_proche: close.firstName || "", nom_proche: close.lastName || "", adresse_proche: contactAddress(close), prenom_defunt: deceased.firstName || "", nom_defunt: deceased.lastName || "", date_deces: deathCaseDate(deathCase, deceased) ? formatFullDate(deathCaseDate(deathCase, deceased)) : "date non renseignee" };
 }
 
 function fillDeathTemplate(value = "", deathCase, relative) {
