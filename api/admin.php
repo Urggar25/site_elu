@@ -635,11 +635,12 @@ function append_activity(array &$state, array $user, string $action, string $tar
 }
 
 // Never fetch or decode an entire collection for a targeted mutation.
-function admin_entity_path(PDO $database, string $collection, string $field, string $id): ?string
+function admin_entity_path(PDO $database, string $collection, string $field, string $id, bool $sqlDeath=false): ?string
 {
+    $stateTable = $sqlDeath ? sql_admin_metadata_table(true) : 'admin_state';
     // JSON_SEARCH uses LIKE patterns. Escape all pattern characters explicitly.
     $pattern = strtr($id, ['!' => '!!', '%' => '!%', '_' => '!_']);
-    $query = $database->prepare("SELECT JSON_UNQUOTE(JSON_SEARCH(state_json, 'one', ?, '!', ?)) FROM admin_state WHERE id = 1");
+    $query = $database->prepare("SELECT JSON_UNQUOTE(JSON_SEARCH(state_json, 'one', ?, '!', ?)) FROM {$stateTable} WHERE id = 1");
     $query->execute([$pattern, '$.' . $collection . '[*].' . $field]);
     $path = $query->fetchColumn();
     $suffix = '.' . $field;
@@ -648,15 +649,16 @@ function admin_entity_path(PDO $database, string $collection, string $field, str
     if (!preg_match('/^\$\.' . preg_quote($collection, '/') . '\[\d+\]$/D', $path)) {
         throw new RuntimeException('Chemin JSON cible invalide.');
     }
-    $check = $database->prepare('SELECT JSON_UNQUOTE(JSON_EXTRACT(state_json, ?)) FROM admin_state WHERE id = 1');
+    $check = $database->prepare('SELECT JSON_UNQUOTE(JSON_EXTRACT(state_json, ?)) FROM ' . $stateTable . ' WHERE id = 1');
     $check->execute([$path . $suffix]);
     if ($check->fetchColumn() !== $id) throw new RuntimeException('Identifiant cible ambigu.');
     return $path;
 }
 
-function admin_entity_read(PDO $database, string $path): ?array
+function admin_entity_read(PDO $database, string $path, bool $sqlDeath=false): ?array
 {
-    $query = $database->prepare('SELECT JSON_EXTRACT(state_json, ?) FROM admin_state WHERE id = 1');
+    $stateTable = $sqlDeath ? sql_admin_metadata_table(true) : 'admin_state';
+    $query = $database->prepare('SELECT JSON_EXTRACT(state_json, ?) FROM ' . $stateTable . ' WHERE id = 1');
     $query->execute([$path]);
     $row = json_decode((string) $query->fetchColumn(), true);
     return is_array($row) ? $row : null;
@@ -670,12 +672,15 @@ function write_admin_entity_updates(array $updates, array $user, string $operati
     }
     if (!$sqlDeath) ensure_admin_state_table();
     $database = db();
+    $stateTable = $sqlDeath ? sql_admin_metadata_table(true) : 'admin_state';
+    $setUpdatedAt = $stateTable === 'migration_admin_metadata_v1'
+        ? 'GREATEST(NOW(6), updated_at + INTERVAL 1 MICROSECOND)' : 'NOW()';
     $database->beginTransaction();
     try {
         // Same lock order as lifecycle operations: index singleton, metadata, then contact.
         if ($sqlDeath) contact_sql_admin_lock($database);
         $deathCaseForContact = null;
-        $lock = $database->query('SELECT id FROM admin_state WHERE id = 1 FOR UPDATE');
+        $lock = $database->query('SELECT id FROM ' . $stateTable . ' WHERE id = 1 FOR UPDATE');
         if (!$lock->fetchColumn()) throw new RuntimeException('Etat administration introuvable.');
         $lock->closeCursor();
         foreach ($updates as $update) {
@@ -696,10 +701,10 @@ function write_admin_entity_updates(array $updates, array $user, string $operati
                 contact_sql_admin_apply_death($database, $id, $deathCaseForContact, $value);
                 continue;
             }
-            $path = admin_entity_path($database, $collection, 'id', $lookupId);
-            if ($path === null && $lookupId !== $id) $path = admin_entity_path($database, $collection, 'id', $id);
+            $path = admin_entity_path($database, $collection, 'id', $lookupId, $sqlDeath);
+            if ($path === null && $lookupId !== $id) $path = admin_entity_path($database, $collection, 'id', $id, $sqlDeath);
             if ($sqlDeath && $collection === 'deathCases') {
-                $old = $path !== null ? admin_entity_read($database, $path) : null;
+                $old = $path !== null ? admin_entity_read($database, $path, $sqlDeath) : null;
                 if ($path !== null && !is_string($update['expectedUpdatedAt'] ?? null)) {
                     throw new ContactSqlRevisionConflict('Version du dossier requise.');
                 }
@@ -718,36 +723,36 @@ function write_admin_entity_updates(array $updates, array $user, string $operati
                 }
             }
             if ($path !== null && $collection === 'deathCases' && isset($update['expectedUpdatedAt'])) {
-                $old = admin_entity_read($database, $path);
+                $old = admin_entity_read($database, $path, $sqlDeath);
                 if ((string) ($old['updatedAt'] ?? '') !== (string) $update['expectedUpdatedAt'] && ($remove || $old != $value)) {
                     throw new RuntimeException('Dossier modifie par une autre session. Rechargez avant de recommencer.');
                 }
             }
             if ($remove) {
                 if ($path !== null) {
-                    $stmt = $database->prepare('UPDATE admin_state SET state_json = JSON_REMOVE(state_json, ?), updated_at = NOW() WHERE id = 1');
+                    $stmt = $database->prepare('UPDATE ' . $stateTable . ' SET state_json = JSON_REMOVE(state_json, ?), updated_at = ' . $setUpdatedAt . ' WHERE id = 1');
                     $stmt->execute([$path]);
                 }
-                if (admin_entity_path($database, $collection, 'id', $id) !== null) throw new RuntimeException('Suppression non verifiee.');
+                if (admin_entity_path($database, $collection, 'id', $id, $sqlDeath) !== null) throw new RuntimeException('Suppression non verifiee.');
                 continue;
             }
             if ($path !== null) {
-                $stmt = $database->prepare('UPDATE admin_state SET state_json = JSON_SET(state_json, ?, JSON_EXTRACT(?, "$")), updated_at = NOW() WHERE id = 1');
+                $stmt = $database->prepare('UPDATE ' . $stateTable . ' SET state_json = JSON_SET(state_json, ?, JSON_EXTRACT(?, "$")), updated_at = ' . $setUpdatedAt . ' WHERE id = 1');
                 $stmt->execute([$path, admin_json_encode($value)]);
             } elseif (!empty($update['insertIfMissing'])) {
                 if ($collection === 'deathCases' && !empty($value['deceasedId']) &&
-                    admin_entity_path($database, $collection, 'deceasedId', (string) $value['deceasedId']) !== null) {
+                    admin_entity_path($database, $collection, 'deceasedId', (string) $value['deceasedId'], $sqlDeath) !== null) {
                     throw new RuntimeException('Un dossier existe deja pour ce defunt. Rechargez la liste.');
                 }
                 $root = '$.' . $collection;
                 // Initialise missing arrays; append at their root, not at a possibly absent index.
-                $stmt = $database->prepare('UPDATE admin_state SET state_json = JSON_SET(state_json, ?, JSON_ARRAY_APPEND(CASE WHEN JSON_TYPE(JSON_EXTRACT(state_json, ?)) = "ARRAY" THEN JSON_EXTRACT(state_json, ?) ELSE JSON_ARRAY() END, "$", JSON_EXTRACT(?, "$"))), updated_at = NOW() WHERE id = 1');
+                $stmt = $database->prepare('UPDATE ' . $stateTable . ' SET state_json = JSON_SET(state_json, ?, JSON_ARRAY_APPEND(CASE WHEN JSON_TYPE(JSON_EXTRACT(state_json, ?)) = "ARRAY" THEN JSON_EXTRACT(state_json, ?) ELSE JSON_ARRAY() END, "$", JSON_EXTRACT(?, "$"))), updated_at = ' . $setUpdatedAt . ' WHERE id = 1');
                 $stmt->execute([$root, $root, $root, admin_json_encode($value)]);
             } else {
                 throw new RuntimeException('Enregistrement cible introuvable : ' . $collection);
             }
-            $savedPath = admin_entity_path($database, $collection, 'id', $id);
-            if ($savedPath === null || admin_entity_read($database, $savedPath) != $value) {
+            $savedPath = admin_entity_path($database, $collection, 'id', $id, $sqlDeath);
+            if ($savedPath === null || admin_entity_read($database, $savedPath, $sqlDeath) != $value) {
                 throw new RuntimeException('Verification de sauvegarde echouee : ' . $collection);
             }
         }
@@ -760,7 +765,7 @@ function write_admin_entity_updates(array $updates, array $user, string $operati
             'detail' => clean_string($detail, 500),
             'createdAt' => gmdate('c'),
         ];
-        $stmt = $database->prepare('UPDATE admin_state SET state_json = JSON_SET(state_json, "$.activityLog", JSON_ARRAY_INSERT(COALESCE(JSON_EXTRACT(state_json, "$.activityLog"), JSON_ARRAY()), "$[0]", JSON_EXTRACT(?, "$"))), updated_at = NOW() WHERE id = 1');
+        $stmt = $database->prepare('UPDATE ' . $stateTable . ' SET state_json = JSON_SET(state_json, "$.activityLog", JSON_ARRAY_INSERT(COALESCE(JSON_EXTRACT(state_json, "$.activityLog"), JSON_ARRAY()), "$[0]", JSON_EXTRACT(?, "$"))), updated_at = ' . $setUpdatedAt . ' WHERE id = 1');
         $stmt->execute([admin_json_encode($activity)]);
         $database->commit();
     } catch (Throwable $error) {
@@ -1017,6 +1022,65 @@ function delete_admin_contacts_by_ids(array $submittedIds, array $user): array
     }
 }
 
+// Separate entry point for a staged admin client. It cannot emit all contacts.
+if (($_GET['action'] ?? '') === 'sql-metadata-rehearsal') {
+    require_once __DIR__ . '/contact_sql_metadata.php';
+    if (!sql_admin_compact_enabled()) {
+        http_response_code(404);
+        exit;
+    }
+    require_once __DIR__ . '/contact_sql_workbench_guard.php';
+    require_once __DIR__ . '/contact_sql_read_model.php';
+    contact_workbench_require_admin();
+    $method=$_SERVER['REQUEST_METHOD'] ?? '';
+    if (!in_array($method,['GET','POST'],true)) {
+        header('Allow: GET, POST');
+        json_response(['ok'=>false,'error'=>'Méthode non autorisée.'],405);
+    }
+    if ($method==='POST' && !contact_workbench_token_matches(
+        $_SESSION['contact_workbench_csrf'] ?? null, $_SERVER['HTTP_X_CONTACT_WORKBENCH_TOKEN'] ?? null
+    )) {
+        json_response(['ok'=>false,'error'=>'Jeton de session invalide.'],403);
+    }
+    $actor=clean_string($_SESSION['user_id'],64);
+    session_write_close();
+    try {
+        if ($method==='POST') {
+            if (strtolower(trim(explode(';', $_SERVER['CONTENT_TYPE'] ?? '')[0])) !== 'application/json') {
+                json_response(['ok'=>false,'error'=>'Type de requête invalide.'],415);
+            }
+            $raw=file_get_contents('php://input',false,null,0,524289);
+            if ($raw===false || strlen($raw)>524288) json_response(['ok'=>false,'error'=>'Requête trop volumineuse.'],413);
+            $input=json_decode($raw,true,32,JSON_THROW_ON_ERROR);
+            if (!is_array($input) || !is_array($input['changes'] ?? null) || !is_string($input['version'] ?? null)) {
+                throw new InvalidArgumentException('Données compactes ou version invalides.');
+            }
+            $v=sql_admin_save_compact(db(),$input['changes'],$input['version'],[
+                'id'=>bin2hex(random_bytes(12)), 'userId'=>$actor, 'userName'=>'Compte de test',
+                'action'=>clean_string($input['operation'] ?? 'mise a jour',120),
+                'target'=>clean_string($input['target'] ?? 'administration',160),
+                'detail'=>clean_string($input['detail'] ?? '',500), 'createdAt'=>gmdate('c'),
+            ]);
+            json_response(['ok'=>true,'verified'=>true,'partial'=>true,'version'=>$v]);
+        }
+        $row=db()->query('SELECT state_json, CAST(UNIX_TIMESTAMP(updated_at) AS CHAR) AS version
+            FROM migration_admin_metadata_v1 WHERE id=1')->fetch(PDO::FETCH_ASSOC);
+        if (!$row) json_response(['ok'=>false,'error'=>'Métadonnées SQL non initialisées.'],503);
+        $state=contact_sql_object($row['state_json']);
+        header('Content-Type: application/json; charset=utf-8');
+        header('X-Content-Type-Options: nosniff');
+        echo '{"ok":true,"storage":"sql-rehearsal","version":'
+          . json_encode($row['version'], JSON_THROW_ON_ERROR) . ',"state":' . $state . '}';
+    } catch (SqlAdminMetadataConflict $e) {
+        json_response(['ok'=>false,'error'=>$e->getMessage()],409);
+    } catch (InvalidArgumentException | JsonException $e) {
+        json_response(['ok'=>false,'error'=>'Modifications non compatibles avec cette copie SQL.'],400);
+    } catch (Throwable $e) {
+        json_response(['ok'=>false,'error'=>'Métadonnées SQL indisponibles.'],503);
+    }
+    exit;
+}
+
 // Opt-in replay of the current death-case POST contract against a restored copy.
 if (($_GET['action'] ?? '') === 'sql-death-entity-rehearsal') {
     if (!defined('SITE_SQL_DEATH_ENTITY_REHEARSAL') || SITE_SQL_DEATH_ENTITY_REHEARSAL !== true
@@ -1044,7 +1108,7 @@ if (($_GET['action'] ?? '') === 'sql-death-entity-rehearsal') {
         contact_sql_death_batch($data['entityUpdates']);
         write_admin_entity_updates($data['entityUpdates'], ['id'=>$actor,'login'=>'Compte de test','role'=>'admin'],
             clean_string($data['operation'] ?? 'mise a jour',80), 'dossier deces', clean_string($data['detail'] ?? '',500), true);
-        $version=(string)db()->query('SELECT UNIX_TIMESTAMP(updated_at) FROM admin_state WHERE id=1')->fetchColumn();
+        $version=(string)db()->query('SELECT UNIX_TIMESTAMP(updated_at) FROM ' . sql_admin_metadata_table(true) . ' WHERE id=1')->fetchColumn();
         json_response(['ok'=>true,'verified'=>true,'partial'=>true,'version'=>$version]);
     } catch (ContactSqlRevisionConflict | ContactSqlProtected $error) {
         json_response(['ok'=>false,'error'=>$error->getMessage()],409);

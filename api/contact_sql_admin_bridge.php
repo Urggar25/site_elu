@@ -57,7 +57,7 @@ function contact_sql_admin_death_refs(PDO $db, array $case, ?string $priorAlias,
         if ($isNew) {
             $aliases=contact_lifecycle_statement($db,'SELECT alias_id FROM migration_contact_alias_v1 WHERE ordinal=?',[$ordinal])->fetchAll(PDO::FETCH_COLUMN);
             foreach ($aliases as $knownAlias) {
-                if (admin_entity_path($db,'deathCases','deceasedId',$knownAlias)!==null) {
+                if (admin_entity_path($db,'deathCases','deceasedId',$knownAlias,true)!==null) {
                     throw new ContactSqlProtected('Un dossier existe déjà pour ce défunt.');
                 }
             }

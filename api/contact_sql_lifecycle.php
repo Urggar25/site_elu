@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/contact_sql_write_model.php';
+require_once __DIR__ . '/contact_sql_metadata.php';
 
 final class ContactSqlProtected extends RuntimeException {}
 
@@ -66,7 +67,8 @@ function contact_lifecycle_record(PDO $db,int $ordinal): ?array
 
 function contact_lifecycle_reject_unsafe_retirement(PDO $db,array $row): void
 {
-    $metadata=$db->query("SELECT JSON_REMOVE(state_json, '$.localContacts') FROM admin_state WHERE id=1 FOR UPDATE")->fetchColumn();
+    $stateTable=sql_admin_metadata_table(true);
+    $metadata=$db->query("SELECT JSON_REMOVE(state_json, '$.localContacts') FROM {$stateTable} WHERE id=1 FOR UPDATE")->fetchColumn();
     $state=is_string($metadata) ? json_decode($metadata,true,512,JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING) : null;
     if (!is_array($state)) throw new ContactSqlProtected('Dépendances non vérifiables.');
     $ordinal=(int) $row['ordinal'];

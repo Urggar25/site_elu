@@ -240,3 +240,20 @@ Il met encore à jour dans MariaDB les métadonnées contenues dans le gros JSON
 séparer ces métadonnées reste indispensable avant la bascule. Ne pas utiliser
 ce chemin avec des écrans ouverts sur l'ancien stockage ; pas de double
 écriture ni de réconciliation automatique. Aucun courrier n'est envoyé.
+
+### Séparer l’état administratif des fiches dans la copie
+Sur une base de répétition suffixée `_migration`, déjà pourvue du miroir exact
+et de la copie de travail, créer `migration_admin_metadata_v1` avec
+`migration/admin_metadata_rehearsal.sql`, puis exécuter
+`php migration/load_admin_metadata.php`. L’initialisation échoue si une
+fiche manque, diffère du JSON, ou si les métadonnées existent déjà. Elle garde
+l’empreinte de l’état historique et pointe vers une seule photographie.
+
+Avec `SITE_SQL_ADMIN_COMPACT === true`, la route administrative de répétition
+`api/admin.php?action=sql-metadata-rehearsal` lit cet état sans la liste des
+contacts. Son POST accepte seulement le réglage de navigation mobile, avec
+jeton de session et version récente. Les sauvegardes de dossiers décès de
+répétition et le contrôle de références avant archivage utilisent les mêmes
+métadonnées. Le JSON d’origine n’est plus réécrit dans ces parcours de
+répétition. Aucun écran de production n’utilise encore ces routes. Le mode
+normal garde son comportement tant que l’intégration n’est pas achevée.
