@@ -24,7 +24,7 @@ function contact_index_simple_batch(PDO $db, string $table, array $rows): void
     $stmt->execute();
 }
 
-function contact_index_load(PDO $db, $input): array
+function contact_index_load(PDO $db, $input, bool $reconciled = false): array
 {
     $database = $db->query('SELECT DATABASE()')->fetchColumn();
     if (!is_string($database) || !preg_match('/^[a-zA-Z0-9_]+_migration$/D', $database)) {
@@ -39,13 +39,19 @@ function contact_index_load(PDO $db, $input): array
             || $db->query('SELECT 1 FROM migration_contact_search_v1 LIMIT 1')->fetchColumn()) {
             throw new RuntimeException('Index non vide ; aucune écriture.');
         }
+        $sourceTable='migration_contacts_v1';
+        if ($reconciled) {
+            require_once __DIR__.'/../api/contact_sql_snapshot.php';
+            contact_snapshot_require_reconciled($db);
+            $sourceTable='migration_contacts_work_v1';
+        }
         $count = $terms = 0;
         $block = [];
-        $commitBlock = static function(array $batch) use ($db, &$terms): void {
+        $commitBlock = static function(array $batch) use ($db, &$terms, $sourceTable): void {
             if (!$batch) return;
             [$first, $last] = [(int) $batch[0]['ordinal'], (int) $batch[count($batch)-1]['ordinal']];
             // Verify frozen source bytes by bounded ranges, not by comparing IDs.
-            $s = $db->prepare('SELECT ordinal,SHA2(payload,256) FROM migration_contacts_v1 WHERE ordinal BETWEEN ? AND ? ORDER BY ordinal');
+            $s = $db->prepare("SELECT ordinal,SHA2(payload,256) FROM $sourceTable WHERE ordinal BETWEEN ? AND ? ORDER BY ordinal");
             $s->execute([$first,$last]);
             $hashes=$s->fetchAll(PDO::FETCH_KEY_PAIR);
             $flags = $index = $aliases = [];
@@ -87,9 +93,9 @@ function contact_index_load(PDO $db, $input): array
             if (count($block)>=200) { $commitBlock($block); $block=[]; }
         }
         $commitBlock($block);
-        $source=(int) $db->query('SELECT COUNT(*) FROM migration_contacts_v1')->fetchColumn();
+        $source=(int) $db->query("SELECT COUNT(*) FROM $sourceTable")->fetchColumn();
         $working=(int) $db->query('SELECT COUNT(*) FROM migration_contacts_work_v1')->fetchColumn();
-        if (!$count || $count!==$source || $count!==$working) throw new RuntimeException('Projection incomplète.');
+        if (($count===0 && !$reconciled) || $count!==$source || $count!==$working) throw new RuntimeException('Projection incomplète.');
         $marker=$db->prepare('INSERT INTO migration_contact_index_ready_v1 (id,indexed_rows) VALUES (1,?)');
         $marker->execute([$count]);
         $db->commit();
@@ -103,11 +109,12 @@ function contact_index_load(PDO $db, $input): array
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 if (realpath($argv[0] ?? '') === __FILE__) {
     try {
-        if (count($argv)!==2 || !is_file($argv[1])) throw new InvalidArgumentException('Usage: php load_contact_keyword_index.php projection.jsonl');
+        $reconciled=count($argv)===3 && $argv[2]==='--reconciled';
+        if ((count($argv)!==2 && !$reconciled) || !is_file($argv[1])) throw new InvalidArgumentException('Usage: php load_contact_keyword_index.php projection.jsonl [--reconciled]');
         require __DIR__ . '/../api/config.php';
         $input=fopen($argv[1],'rb');
         if (!$input) throw new RuntimeException('Projection illisible.');
-        try { echo json_encode(contact_index_load(db(),$input),JSON_THROW_ON_ERROR) . "\n"; }
+        try { echo json_encode(contact_index_load(db(),$input,$reconciled),JSON_THROW_ON_ERROR) . "\n"; }
         finally { fclose($input); }
     } catch (Throwable $e) {
         fwrite(STDERR,"Chargement de l’index annulé. Source et index non modifiés.\n");
