@@ -172,6 +172,8 @@ contact_bulk_dispatch($db, ['action' => 'bulk-keywords', 'receipt' => $receipt()
 bulk_assert($keywords(3) === [] && (int)$db->query('SELECT deceased FROM migration_contact_search_v1 WHERE ordinal=3')->fetchColumn() === 0, 'Retrait du décès indexé');
 
 // Manual list from a selection containing an ambiguous historical identifier.
+// Each record normally owns its canonical alias; strip it from ordinal 6 so only the shared "DUP" remains.
+$db->exec("DELETE FROM migration_contact_alias_v1 WHERE ordinal=6 AND alias_id<>'DUP'");
 $list = ['action' => 'bulk-list', 'receipt' => $receipt(), 'name' => 'Sélection', 'scope' => ['ordinals' => ['1', '6'], 'expected' => 2]];
 $ask = contact_bulk_dispatch($db, $list, $moderator);
 bulk_assert($ask['created'] === false && $ask['skipped'] === 1, 'Confirmation des fiches sans identifiant unique');
