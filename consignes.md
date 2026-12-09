@@ -76,3 +76,5 @@ Incident : la création de dossiers décès a dépassé la limite PHP de 2 Gio a
 - Recherche SQL : éviter JSON_TABLE pour les champs identité déjà scalaires ; paginer les ordinaux avant de lire les payloads et résoudre les alias. Ne pas remplacer une recherche contient par un préfixe sans validation. Mesurer sur Hostinger avant d'annoncer un gain.
 
 - Les projections persistantes SQL sont calculées depuis payload, sans écriture manuelle. Vérifier leur présence avant utilisation et conserver les anciens critères en secours. Les recherches contient restent des sous-chaînes, pas des préfixes.
+
+- Recherche rapide : une table dérivée étroite est maintenue par triggers transactionnels sur toutes les écritures contacts. Ne l'utiliser que si le marqueur de vérification existe et que les filtres sont compatibles. Ne jamais modifier les résultats pour accélérer une recherche. Comparer les fiches décodées par valeur, pas par identité d'objet PHP. Valider MariaDB avant fusion.

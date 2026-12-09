@@ -65,12 +65,12 @@ function contact_screen_projection(?PDO $db=null): bool {
     }
     return $ready;
 }
-function contact_screen_projection_column(string $field,string $suffix): ?string {
+function contact_screen_projection_column(string $field,string $suffix,bool $light=false): ?string {
     $map=['firstName'=>'first','lastName'=>'last','usageName'=>'usage','birthName'=>'birth','city'=>'city'];
-    return contact_screen_projection() && isset($map[$field]) ? 'c.search_'.$map[$field].'_'.$suffix : null;
+    return ($light || contact_screen_projection()) && isset($map[$field]) ? 'c.search_'.$map[$field].'_'.$suffix : null;
 }
-function contact_screen_rule(string $field,string $type,string $op,string $value,array &$args): string {
-    $p=contact_screen_field_sql($field);
+function contact_screen_rule(string $field,string $type,string $op,string $value,array &$args,bool $light=false): string {
+    $p=$light && $field==='city' ? 'c.city_json' : contact_screen_field_sql($field);
     $array="CASE WHEN JSON_TYPE($p)='ARRAY' THEN $p ELSE JSON_ARRAY($p) END";
     $rows="JSON_TABLE($array,'$[*]' COLUMNS (v TEXT PATH '$' NULL ON EMPTY NULL ON ERROR)) fval";
     $norm=contact_screen_normal_sql('CONVERT(fval.v USING utf8mb4)');
@@ -93,12 +93,18 @@ function contact_screen_rule(string $field,string $type,string $op,string $value
     if (!in_array($op,['contains','not_contains','equals','not_equals','starts_with'],true)) throw new InvalidArgumentException('Opérateur invalide.');
     $neg=in_array($op,['not_contains','not_equals'],true);
     // City retains its array/null fallback: historical non-scalar values must not change semantics.
-    $projected=$type==='text' && $field!=='city' ? contact_screen_projection_column($field,'norm') : null;
+    $projected=$type==='text' && $field!=='city' ? contact_screen_projection_column($field,'norm',$light) : null;
     if ($projected!==null) $norm=$projected;
     if (in_array($op,['equals','not_equals'],true)) {
         $test="$norm = ?";$args[]=$value;
     } else {
         $test="$norm LIKE ? ESCAPE '!'";$args[]=($op==='starts_with'?'':'%').contact_screen_like($value).'%';
+    }
+    if ($light && $field==='city') {
+        // Only strings use the scalar shortcut. Preserve the old array/null/object matcher.
+        $scalar=str_replace($norm,'c.search_city_norm',$test);
+        $args[]=$args[count($args)-1];
+        return ($neg?'NOT ':'')."(CASE WHEN c.city_kind='STRING' THEN ($scalar) ELSE EXISTS (SELECT 1 FROM $rows WHERE $test) END)";
     }
     if ($projected!==null) return ($neg?'NOT ':'')."($test)";
     // Alias fields are scalar by construction (contact_screen_field_sql returns JSON_QUOTE).
@@ -124,10 +130,11 @@ function contact_screen_activity(array $metadata,string $kind): array {
     } else throw new InvalidArgumentException('Activité inconnue.');
     return array_values(array_unique(array_filter($ids,'is_string')));
 }
-function contact_screen_plan(array $filters,array $metadata): array {
+function contact_screen_plan(array $filters,array $metadata,bool $light=false): array {
     $fields=contact_screen_fields($metadata);
-    $where=['c.retired=0','s.institution=0'];$args=[];
-    if (($filters['includeDeceased'] ?? false)!==true) $where[]='s.deceased=0';
+    $status=$light?'c':'s';
+    $where=['c.retired=0',"$status.institution=0"];$args=[];
+    if (($filters['includeDeceased'] ?? false)!==true) $where[]="$status.deceased=0";
     foreach (['keywordIds','keywordExcludeIds'] as $key) {
         $ids=contact_sql_keyword_ids($filters[$key] ?? []);
         if (!$ids) continue;
@@ -154,7 +161,7 @@ function contact_screen_plan(array $filters,array $metadata): array {
     foreach ($rules as $rule) {
         $field=$rule['field'] ?? '';$op=$rule['op'] ?? 'contains';$v=$rule['value'] ?? '';
         if (!is_string($field)||!isset($fields[$field])||!is_string($op)||!is_string($v)||strlen($v)>1000) throw new InvalidArgumentException('Critère invalide.');
-        $parts[]=contact_screen_rule($field,$fields[$field],$op,$v,$args);
+        $parts[]=contact_screen_rule($field,$fields[$field],$op,$v,$args,$light);
     }
     if ($parts) $where[]='('.implode(($filters['fieldJoinMode'] ?? 'AND')==='OR'?' OR ':' AND ',$parts).')';
     foreach (['pickerName'=>['lastName','usageName','birthName'],'pickerCity'=>['city','postalCode']] as $key=>$columns) {
@@ -162,7 +169,7 @@ function contact_screen_plan(array $filters,array $metadata): array {
         if ($v==='') continue;
         if (!is_string($v)||strlen($v)>500) throw new InvalidArgumentException('Recherche de référence invalide.');
         $parts=[];
-        foreach ($columns as $field) $parts[]=contact_screen_rule($field,'text','contains',$v,$args);
+        foreach ($columns as $field) $parts[]=contact_screen_rule($field,'text','contains',$v,$args,$light);
         $where[]='('.implode(' OR ',$parts).')';
     }
     $activity=$filters['activityKind'] ?? '';
@@ -192,23 +199,65 @@ function contact_screen_plan(array $filters,array $metadata): array {
     $order="CASE WHEN c.ordinal>$boundary THEN 0 ELSE 1 END, CASE WHEN c.ordinal>$boundary THEN c.ordinal ELSE 0 END DESC,c.ordinal";
     if ($sort!=='') {
         if (!is_string($sort)||!isset($fields[$sort])) throw new InvalidArgumentException('Tri invalide.');
-        $sortExpr=contact_screen_projection_column($sort,'raw') ?? ('JSON_UNQUOTE('.contact_screen_field_sql($sort).')');
+        $sortExpr=contact_screen_projection_column($sort,'raw',$light) ?? ('JSON_UNQUOTE('.contact_screen_field_sql($sort).')');
         $order=$sortExpr.' COLLATE utf8mb4_unicode_ci '.(($filters['sortOrder'] ?? '')==='desc'?'DESC':'ASC').', c.ordinal';
     }
-    return ['from'=>' FROM migration_contacts_work_v1 c JOIN migration_contact_search_v1 s ON c.ordinal=s.ordinal WHERE '.implode(' AND ',$where),'args'=>$args,'order'=>$order];
+    $from=$light?' FROM migration_contact_fast_v1 c WHERE ':' FROM migration_contacts_work_v1 c JOIN migration_contact_search_v1 s ON c.ordinal=s.ordinal WHERE ';
+    return ['from'=>$from.implode(' AND ',$where),'args'=>$args,'order'=>$order];
+}
+/** A separate small table is used only for filters that can be compiled without the payload. */
+function contact_screen_light_ready(PDO $db): bool {
+    try {return (bool)$db->query('SELECT id FROM migration_contact_fast_ready_v1 WHERE id=1')->fetchColumn();}
+    catch (PDOException $e) {if ((int)($e->errorInfo[1]??0)===1146) return false;throw $e;}
+}
+function contact_screen_light_eligible(array $filters,array $metadata): bool {
+    $allowed=['q','includeDeceased','keywordIds','keywordExcludeIds','keywordMode','rules','fieldJoinMode','activityKind','sortBy','sortOrder','page','perPage','selectedOrdinals','linkOnly','pickerName','pickerCity','savedListId'];
+    if (array_diff(array_keys($filters),$allowed)) return false;
+    foreach (['q','activityKind','pickerCity'] as $key) if (($filters[$key]??'')!=='') return false;
+    if (isset($filters['savedListId'])) return false;
+    $fields=contact_screen_fields($metadata);
+    $identity=['firstName','lastName','usageName','birthName','city'];
+    if (($filters['sortBy']??'')!=='' && !in_array($filters['sortBy'],$identity,true)) return false;
+    if (!is_array($filters['rules']??[])) return false;
+    foreach ($filters['rules']??[] as $rule) {
+        if (!is_array($rule)) return false;
+        $field=$rule['field']??'';
+        if (!in_array($field,$identity,true)||($fields[$field]??null)!=='text'||!in_array($rule['op']??'contains',['contains','not_contains','equals','not_equals','starts_with'],true)) return false;
+    }
+    return true;
 }
 function contact_screen_page(PDO $db,array $filters,array $metadata): array {
     $limit=contact_sql_pos($filters['perPage'] ?? 100,'perPage',1,1000);
     $page=contact_sql_pos($filters['page'] ?? 1,'page',1,1000000);
     $started=hrtime(true);
-    $projected=contact_screen_projection($db);
-    $plan=contact_screen_plan($filters,$metadata);
+    $light=contact_screen_light_ready($db);
+    $fast=$light && contact_screen_light_eligible($filters,$metadata);
+    $projected=$fast || contact_screen_projection($db);
+    $plan=contact_screen_plan($filters,$metadata,$fast);
     $planned=hrtime(true);
     $total=(int)contact_lifecycle_statement($db,'SELECT COUNT(*)'.$plan['from'],$plan['args'])->fetchColumn();
     $counted=hrtime(true);
     $page=min($page,max(1,(int)ceil($total/$limit)));
     // Resolve only the page ordinals before reading wide payloads and computing link IDs.
-    $ids=contact_lifecycle_statement($db,'SELECT c.ordinal'.$plan['from'].' ORDER BY '.$plan['order'].' LIMIT ? OFFSET ?',array_merge($plan['args'],[$limit,($page-1)*$limit]))->fetchAll(PDO::FETCH_COLUMN);
+    $offset=($page-1)*$limit;
+    if ($total===0) $ids=[];
+    elseif ($fast && ($filters['sortBy']??'')==='') {
+        // Two index-ordered ranges preserve the historical order without CASE/filesort.
+        // Query the new rows first, then the historic rows. Count the new range only for deep pages.
+        $boundary=(int)$db->query('SELECT source_contact_count FROM migration_admin_metadata_v1 WHERE id=1')->fetchColumn();
+        $newFrom=$plan['from'].' AND c.ordinal>?';
+        $oldFrom=$plan['from'].' AND c.ordinal<=?';
+        $newArgs=array_merge($plan['args'],[$boundary]);
+        $oldArgs=array_merge($plan['args'],[$boundary]);
+        if ($offset===0) {
+            $ids=contact_lifecycle_statement($db,'SELECT c.ordinal'.$newFrom.' ORDER BY c.ordinal DESC LIMIT ?',array_merge($newArgs,[$limit]))->fetchAll(PDO::FETCH_COLUMN);
+            if (count($ids)<$limit) $ids=array_merge($ids,contact_lifecycle_statement($db,'SELECT c.ordinal'.$oldFrom.' ORDER BY c.ordinal LIMIT ?',array_merge($oldArgs,[$limit-count($ids)]))->fetchAll(PDO::FETCH_COLUMN));
+        } else {
+            $newCount=(int)contact_lifecycle_statement($db,'SELECT COUNT(*)'.$newFrom,$newArgs)->fetchColumn();
+            $ids=$offset<$newCount?contact_lifecycle_statement($db,'SELECT c.ordinal'.$newFrom.' ORDER BY c.ordinal DESC LIMIT ? OFFSET ?',array_merge($newArgs,[$limit,$offset]))->fetchAll(PDO::FETCH_COLUMN):[];
+            if (count($ids)<$limit) $ids=array_merge($ids,contact_lifecycle_statement($db,'SELECT c.ordinal'.$oldFrom.' ORDER BY c.ordinal LIMIT ? OFFSET ?',array_merge($oldArgs,[$limit-count($ids),max(0,$offset-$newCount)]))->fetchAll(PDO::FETCH_COLUMN));
+        }
+    } else $ids=contact_lifecycle_statement($db,'SELECT c.ordinal'.$plan['from'].' ORDER BY '.$plan['order'].' LIMIT ? OFFSET ?',array_merge($plan['args'],[$limit,$offset]))->fetchAll(PDO::FETCH_COLUMN);
     $paged=hrtime(true);
     $rows=[];
     if ($ids) {
@@ -229,12 +278,12 @@ function contact_screen_page(PDO $db,array $filters,array $metadata): array {
     }
     $decoded=hrtime(true);
     // Reuse the exact filtered count when the predicates are identical.
-    $allPeople=' FROM migration_contacts_work_v1 c JOIN migration_contact_search_v1 s ON c.ordinal=s.ordinal WHERE c.retired=0 AND s.institution=0';
+    $allPeople=$light?' FROM migration_contact_fast_v1 c WHERE c.retired=0 AND c.institution=0':' FROM migration_contacts_work_v1 c JOIN migration_contact_search_v1 s ON c.ordinal=s.ordinal WHERE c.retired=0 AND s.institution=0';
     $people=$plan['from']===$allPeople ? $total : (int)$db->query('SELECT COUNT(*)'.$allPeople)->fetchColumn();
     $finished=hrtime(true);
     $ms=static fn($a,$b)=>round(($b-$a)/1000000,2);
     return ['total'=>$total,'people'=>$people,'page'=>$page,'rows'=>$result,'performance'=>[
-        'projection'=>$projected,'planMs'=>$ms($started,$planned),'countMs'=>$ms($planned,$counted),
+        'projection'=>$projected,'lightweight'=>$fast,'planMs'=>$ms($started,$planned),'countMs'=>$ms($planned,$counted),
         'pageMs'=>$ms($counted,$paged),'payloadMs'=>$ms($paged,$loaded),'decodeMs'=>$ms($loaded,$decoded),
         'peopleMs'=>$ms($decoded,$finished),'totalMs'=>$ms($started,$finished)]];
 }
