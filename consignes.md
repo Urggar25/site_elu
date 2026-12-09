@@ -72,3 +72,5 @@ Incident : la création de dossiers décès a dépassé la limite PHP de 2 Gio a
 
 - Ne jamais confondre une photographie de contacts vérifiée à sa création avec un état actuel. Avant l'indexation et la séparation des métadonnées, rattraper les écarts par position sur une copie de travail non utilisée, sous gel des écritures ; conserver le miroir initial et le JSON. Vérifier les empreintes des fiches et de la source, refuser une dérive. Les ordinaux de deux photographies ne sont pas des identifiants métier.
 - En mode SQL, une opération de masse n'envoie jamais une liste de fiches calculée par le navigateur comme vérité : elle envoie le périmètre (ordinaux sélectionnés ou critères) et le nombre affiché ; le serveur recalcule avec `contact_screen_plan` et refuse tout écart. Ne pas décoder les métadonnées en tableaux associatifs avant de les réécrire : un objet vide `{}` deviendrait `[]`.
+
+- Recherche SQL : éviter JSON_TABLE pour les champs identité déjà scalaires ; paginer les ordinaux avant de lire les payloads et résoudre les alias. Ne pas remplacer une recherche contient par un préfixe sans validation. Mesurer sur Hostinger avant d'annoncer un gain.

@@ -37,3 +37,11 @@ $rejected=false;
 try {contact_screen_plan(['savedListId'=>'cycle'],$listMeta);} catch (InvalidArgumentException $e) {$rejected=true;}
 screen_assert($rejected,'Saved list cycle');
 echo "Saved list SQL plan tests OK\n";
+
+foreach (['firstName','lastName','usageName','birthName'] as $field) {
+    foreach (['contains','not_contains','equals','not_equals','starts_with'] as $op) {
+        $args=[];$predicate=contact_screen_rule($field,'text',$op,'marie',$args);
+        screen_assert(!str_contains($predicate,'JSON_TABLE'),'Scalar identity rule avoids JSON_TABLE');
+        screen_assert(count($args)===1 && substr_count($predicate,'?')===1,'Scalar binding');
+    }
+}

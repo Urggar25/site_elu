@@ -1,10 +1,12 @@
 /* Adapter for the existing Contacts view. Never stores partial SQL rows in adminState.localContacts. */
 const sqlContactScreen = {refs:new Map(),refsPending:false,refsError:"",exactOrdinal:"",active:false, csrf:"", page:null, key:"", pending:false, error:"", request:0, keywords:[], baseline:null, busy:false};
 function sqlScreenReset() {
+  sqlContactScreen.pageController?.abort();
   Object.assign(sqlContactScreen,{active:false,csrf:"",page:null,key:"",pending:false,error:"",keywords:[],baseline:null,busy:false});
   sqlContactScreen.request++;sqlContactScreen.refs.clear();sqlContactScreen.refsPending=false;sqlContactScreen.refsError="";sqlContactScreen.exactOrdinal="";
 }
 function sqlScreenUseState(data) {
+  sqlContactScreen.pageController?.abort();
   const first=!sqlContactScreen.active;
   sqlContactScreen.active=true;
   sqlContactScreen.csrf=String(data.csrf||"");
@@ -27,9 +29,9 @@ function sqlScreenFilterPayload(filters) {
     fieldJoinMode:filters.fieldJoinMode,activityKind:filters.activityKind,sortBy:filters.sortBy,sortOrder:filters.sortOrder,
     page:filters.page,perPage:filters.perPage};
 }
-async function sqlScreenRequest(input) {
+async function sqlScreenRequest(input,signal) {
   const response=await fetch(API_BASE+"/admin.php?action=sql-screen",{method:"POST",credentials:"include",
-    headers:{"Content-Type":"application/json","X-Contact-Screen-Token":sqlContactScreen.csrf},body:JSON.stringify(input)});
+    headers:{"Content-Type":"application/json","X-Contact-Screen-Token":sqlContactScreen.csrf},body:JSON.stringify(input),signal});
   const data=await response.json().catch(()=>({}));
   if(response.status===401){expireCurrentSession();throw new Error("Session expirée.");}
   if(!response.ok||data.ok!==true)throw new Error(data.error||"Requête SQL indisponible.");
@@ -52,8 +54,10 @@ function sqlScreenPage(filters) {
   const key=JSON.stringify(payload);
   if(sqlContactScreen.key!==key){
     const request=++sqlContactScreen.request;
+    sqlContactScreen.pageController?.abort();
+    const controller=new AbortController();sqlContactScreen.pageController=controller;
     sqlContactScreen.key=key;sqlContactScreen.page=null;sqlContactScreen.pending=true;sqlContactScreen.error="";
-    sqlScreenRequest({action:"page",filters:payload}).then(data=>{
+    sqlScreenRequest({action:"page",filters:payload},controller.signal).then(data=>{
       if(!sqlContactScreen.active||request!==sqlContactScreen.request)return;
       sqlContactScreen.page={...data,rows:(data.rows||[]).map(sqlScreenRow)};
     }).catch(error=>{
