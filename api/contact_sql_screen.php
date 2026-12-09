@@ -134,6 +134,14 @@ function contact_screen_plan(array $filters,array $metadata): array {
         $parts[]=contact_screen_rule($field,$fields[$field],$op,$v,$args);
     }
     if ($parts) $where[]='('.implode(($filters['fieldJoinMode'] ?? 'AND')==='OR'?' OR ':' AND ',$parts).')';
+    foreach (['pickerName'=>['lastName','usageName','birthName'],'pickerCity'=>['city','postalCode']] as $key=>$columns) {
+        $v=$filters[$key] ?? '';
+        if ($v==='') continue;
+        if (!is_string($v)||strlen($v)>500) throw new InvalidArgumentException('Recherche de référence invalide.');
+        $parts=[];
+        foreach ($columns as $field) $parts[]=contact_screen_rule($field,'text','contains',$v,$args);
+        $where[]='('.implode(' OR ',$parts).')';
+    }
     $activity=$filters['activityKind'] ?? '';
     if ($activity!=='') {
         if (!is_string($activity)) throw new InvalidArgumentException('Activité invalide.');
