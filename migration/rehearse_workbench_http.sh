@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# End-to-end PHP + MariaDB rehearsal on 127.0.0.1 with temporary synthetic data only.
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+base=${1:?Usage: rehearse_workbench_http.sh /absolute/path/to/MariaDB}
+php=${PHP_BIN:-php}
+work=$(mktemp -d /tmp/site-elu-http-test.XXXXXXXX)
+sql_pid='' php_pid=''
+clean() {
+    if [[ -n "$php_pid" ]]; then kill "$php_pid" 2>/dev/null || true; wait "$php_pid" 2>/dev/null || true; fi
+    if [[ -n "$sql_pid" ]]; then kill "$sql_pid" 2>/dev/null || true; wait "$sql_pid" 2>/dev/null || true; fi
+    rm -rf -- "$work"
+}
+trap clean EXIT
+mkdir -p "$work/data" "$work/site/api" "$work/site/assets" "$work/sessions"
+cp "$here/../api/config.php" "$here/../api/"contact_sql_*.php "$work/site/api/"
+cp "$here/../assets/"contact-sql-workbench.{css,js} "$work/site/assets/"
+"$php" -r 'if (!in_array("mysql", PDO::getAvailableDrivers(), true)) exit(2);'
+read -r dbport webport < <(python3 - <<'PY'
+import socket
+with socket.socket() as a,socket.socket() as b:
+    a.bind(("127.0.0.1",0)); b.bind(("127.0.0.1",0))
+    print(a.getsockname()[1],b.getsockname()[1])
+PY
+)
+"$base/scripts/mariadb-install-db" --no-defaults --basedir="$base" --datadir="$work/data" \
+    --auth-root-authentication-method=normal --skip-test-db >"$work/init.log" 2>&1 || {
+    cat "$work/init.log" >&2; exit 1;
+}
+cat >"$work/fixture.sql" <<'SQL'
+CREATE DATABASE synthetic_migration CHARACTER SET utf8mb4;
+USE synthetic_migration;
+CREATE TABLE users (id INT PRIMARY KEY, role VARCHAR(30) NOT NULL);
+INSERT INTO users VALUES (1,'admin'),(2,'moderator');
+CREATE TABLE admin_state (id INT PRIMARY KEY,state_json LONGTEXT NOT NULL) ENGINE=InnoDB;
+INSERT INTO admin_state VALUES (1,'{"localContacts":[{"id":"SYNTH_A","firstName":"Élo","lastName":"FICTIF","city":"Lure","phone":"00123","custom":{"kept":[]}},{"id":"SYNTH_B","firstName":"Zoé","city":"Lure"}]}');
+SQL
+cat "$here/contacts_set_based.sql" "$here/contacts_write_rehearsal.sql" >>"$work/fixture.sql"
+"$base/bin/mariadbd" --no-defaults --bootstrap --basedir="$base" --datadir="$work/data" \
+    --skip-networking <"$work/fixture.sql" >"$work/bootstrap.log" 2>&1 || { cat "$work/bootstrap.log" >&2; exit 1; }
+"$base/bin/mariadbd" --no-defaults --basedir="$base" --datadir="$work/data" --socket='' \
+  --bind-address=127.0.0.1 --port="$dbport" --skip-name-resolve --pid-file="$work/sql.pid" \
+  --log-error="$work/sql.log" --max-statement-time=120 >"$work/sql.stdout" 2>&1 &
+sql_pid=$!
+"$php" -d session.save_path="$work/sessions" -S "127.0.0.1:$webport" -t "$work/site" >"$work/php.log" 2>&1 &
+php_pid=$!
+client=("$base/bin/mariadb" --no-defaults --protocol=TCP --host=127.0.0.1 --port="$dbport" --user=root --skip-ssl)
+for n in {1..20}; do
+  if "${client[@]}" -e 'SELECT 1' >"$work/ping.log" 2>&1; then break; fi
+  sleep .15
+done
+"${client[@]}" -e 'SELECT 1' >/dev/null 2>&1 || { cat "$work/sql.log" >&2; exit 1; }
+web="http://127.0.0.1:$webport/api"
+http() { curl --noproxy '*' -sS --max-time 10 -w '%{http_code}' "$@"; }
+[[ $(http -o "$work/off" "$web/contact_sql_workbench.php") == 404 ]]
+
+dbauth=$(python3 -c 'import secrets; print(secrets.token_hex(18))')
+"${client[@]}" <<SQL
+CREATE USER 'rehearsal_cli'@'127.0.0.1' IDENTIFIED BY '$dbauth';
+GRANT SELECT ON synthetic_migration.users TO 'rehearsal_cli'@'127.0.0.1';
+GRANT SELECT, UPDATE ON synthetic_migration.migration_contacts_work_v1 TO 'rehearsal_cli'@'127.0.0.1';
+GRANT INSERT ON synthetic_migration.migration_contacts_journal_v1 TO 'rehearsal_cli'@'127.0.0.1';
+SQL
+cat >"$work/site/api/db.php" <<PHP
+<?php
+define('SITE_SQL_CONTACT_WORKBENCH', true);
+define('SITE_SESSION_NAME', 'rehearsal_contacts');
+define('DB_NAME', 'synthetic_migration');
+define('DB_HOST', '127.0.0.1');
+define('DB_PORT', $dbport);
+define('DB_USER', 'rehearsal_cli');
+define('DB_PASSWORD', '$dbauth');
+PHP
+for uid in 1 2; do
+  "$php" -d session.save_path="$work/sessions" -r '
+    session_name("rehearsal_contacts"); session_id("fixture-user-".$argv[1]);
+    session_start(); $_SESSION["user_id"]=(int)$argv[1]; session_write_close();
+  ' "$uid"
+done
+admin='rehearsal_contacts=fixture-user-1'
+mod='rehearsal_contacts=fixture-user-2'
+[[ $(http -o "$work/no-session" "$web/contact_sql_workbench.php") == 401 ]]
+[[ $(http -b "$mod" -o "$work/moderator" "$web/contact_sql_workbench.php") == 403 ]]
+[[ $(http -b "$admin" -o "$work/page.html" "$web/contact_sql_workbench.php") == 200 ]]
+token=$(sed -n 's/.*name="contact-workbench-token" content="\([a-f0-9]\{64\}\)".*/\1/p' "$work/page.html")
+[[ "$token" =~ ^[a-f0-9]{64}$ ]]
+api="$web/contact_sql_workbench_api.php"
+post() {
+  local data="$1" out="$2"
+  http -b "$admin" -H "X-Contact-Workbench-Token: $token" -H 'Content-Type: application/json' --data "$data" -o "$work/$out" "$api"
+}
+[[ $(http -b "$admin" -H 'Content-Type: application/json' --data '{"action":"page"}' -o "$work/no-csrf" "$api") == 403 ]]
+[[ $(post '{"action":"page","limit":1,"city":"Lure"}' listing.json) == 200 ]]
+[[ $(post '{"action":"page","limit":1,"city":"Lure","after":"1"}' following.json) == 200 ]]
+[[ $(post '{"action":"save","ordinal":"1","revision":"1","patch":{"phone":"00097"}}' saved.json) == 200 ]]
+[[ $(post '{"action":"save","ordinal":"1","revision":"1","patch":{"phone":"00090"}}' stale.json) == 409 ]]
+[[ $(post '{"action":"by-ordinal","ordinal":"1"}' reload.json) == 200 ]]
+"${client[@]}" --batch --skip-column-names synthetic_migration -e "
+SELECT COUNT(*) FROM migration_contacts_journal_v1;
+SELECT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.phone')) FROM migration_contacts_v1 WHERE ordinal=1;
+SELECT JSON_UNQUOTE(JSON_EXTRACT(state_json,'$.localContacts[0].phone')) FROM admin_state WHERE id=1;
+" >"$work/preservation.txt"
+python3 - "$work" <<'PY'
+import json
+from pathlib import Path
+import sys
+w=Path(sys.argv[1])
+def read(k): return json.loads((w/(k+".json")).read_text())
+assert read("listing")["nextCursor"]=="1"
+assert read("following")["records"][0]["contact"]["id"]=="SYNTH_B"
+assert read("saved")=={"ok":True,"verified":True,"revision":"2"}
+assert read("reload")["record"]["contact"]["phone"]=="00097"
+assert read("reload")["record"]["contact"]["custom"]["kept"]==[]
+assert (w/"preservation.txt").read_text().splitlines()==["1","00123","00123"]
+print("HTTP rehearsal OK: default-off, session/role/CSRF, paging, save/conflict/re-read, raw mirror and source untouched.")
+PY

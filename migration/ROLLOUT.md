@@ -103,3 +103,50 @@ test `rehearse_read_model.sh` exerce le SQL sur MariaDB 12.3.4 (révision
 périmée, conservation du miroir et annulation de transaction) et couvre le
 comportement PHP sur une connexion simulée. Tester encore les sessions,
 connexions concurrentes PDO et workflows complets en environnement restauré.
+
+## Atelier de test des contacts
+
+Cette interface ne remplace pas l'écran Contacts du site. Elle est invisible
+sur le site actif et écrit uniquement dans la copie de travail SQL. Après la
+restauration et la vérification du miroir, appliquer
+`contacts_write_rehearsal.sql` **dans la base isolée seulement**. Dans le
+fichier privé de cette copie (base suffixée `_migration`), ajouter :
+
+    define('SITE_SQL_CONTACT_WORKBENCH', true);
+
+Se connecter au site de test avec un compte administrateur et ouvrir
+`/api/contact_sql_workbench.php`. L'atelier relit la copie de travail lors de
+l'ouverture d'une fiche. Les recherches simples, la pagination par curseur,
+l'édition de l'email, du téléphone, du mobile et des notes sont disponibles.
+Les champs d'identité ne sont pas modifiables ici.
+
+Vérifications de recette à réaliser sur la copie :
+
+1. Rechercher une commune et des préfixes, passer à la page suivante puis revenir,
+   comparer les fiches et les champs personnalisés au miroir.
+2. Ouvrir la même fiche dans deux onglets. Enregistrer depuis le premier.
+   Le second doit refuser son écriture périmée sans perdre son brouillon ni
+   relancer automatiquement la requête.
+3. Recharger la fiche et vérifier le champ, la révision, le journal et
+   l'absence de changement dans la photographie d'origine.
+4. Vérifier 401 sans session, 403 pour un modérateur ou un jeton invalide, et
+   404 quand la configuration de l'atelier est absente ou la base non isolée.
+5. Le site habituel doit continuer à fonctionner comme avant. L'atelier ne
+   valide pas l'import, l'export, les filtres avancés, les courriers ni la bascule.
+
+Le test JS fonctionne avec des réponses simulées ; le test MariaDB exécute
+les requêtes sur des données fictives. Ils ne remplacent pas une recette HTTP
+authentifiée ni le test de deux connexions sur l'hébergeur.
+
+Une recette HTTP automatisée, exclusivement sur des données fictives, est
+également disponible. Elle requiert PHP avec PDO MySQL, MariaDB et Python 3.
+Les deux services temporaires se limitent à l'adresse de bouclage ; aucune
+configuration du dépôt ni session réelle n'est utilisée.
+
+    bash migration/rehearse_workbench_http.sh /chemin/absolu/vers/mariadb-12.3.4-linux-systemd-x86_64
+
+Elle vérifie l'activation par défaut désactivée, les sessions et droits, le
+jeton du formulaire, la pagination, la sauvegarde, le refus d'une révision
+périmée et la relecture. Elle vérifie aussi que le miroir et le JSON source
+restent inchangés. Le test de deux écritures simultanées et la recette sur
+copie restaurée restent des conditions de bascule.

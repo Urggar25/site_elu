@@ -34,6 +34,20 @@ eq(contact_sql_read_result(['kind'=>'one'], [])[0], 404, 'Missing legacy ID');
 eq(contact_sql_read_result(['kind'=>'metadata'], [['payload'=>'{"deathCases":[]}']]), [200, '{"ok":true,"state":{"deathCases":[]}}'], 'Metadata payload');
 eq(contact_sql_read_result(['kind'=>'page','limit'=>10], [])[1], '{"ok":true,"records":[],"nextCursor":null}', 'Empty page');
 
+eq(contact_sql_read_plan(['limit'=>1], true)['sql'],
+    'SELECT ordinal, revision, payload FROM migration_contacts_work_v1 WHERE ordinal > ? ORDER BY ordinal LIMIT ?',
+    'Working copy query');
+eq(contact_sql_read_result(['kind'=>'one'], [['ordinal'=>1,'revision'=>2,'payload'=>$s]])[1],
+    '{"ok":true,"record":{"ordinal":"1","revision":"2","contact":' . $s . '}}',
+    'Working copy returns a revision without re-encoding personal fields');
+require __DIR__ . '/../api/contact_sql_workbench_guard.php';
+eq(contact_workbench_enabled(true, 'private_migration'), true, 'Explicit sandbox enabled');
+eq(contact_workbench_enabled('true', 'private_migration'), false, 'String flag does not enable');
+eq(contact_workbench_enabled(true, 'live'), false, 'No production configuration');
+eq(contact_workbench_token_matches(str_repeat('a',64), str_repeat('a',64)), true, 'Exact token');
+eq(contact_workbench_token_matches(str_repeat('a',64), str_repeat('b',64)), false, 'Wrong token');
+eq(contact_workbench_token_matches(null, null), false, 'Missing token must fail');
+
 if (in_array('--plans', $argv, true)) {
     $cases = [
         'page1' => ['limit'=>2],
@@ -45,6 +59,7 @@ if (in_array('--plans', $argv, true)) {
         'metadata' => ['action'=>'metadata'],
     ];
     $result = array_map('contact_sql_read_plan', $cases);
+    $result['working_after'] = contact_sql_read_plan(['action'=>'by-ordinal','ordinal'=>'1'], true);
     echo json_encode($result, JSON_THROW_ON_ERROR);
     exit;
 }

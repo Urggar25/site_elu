@@ -1,0 +1,22 @@
+:root {
+  color-scheme: light;
+  font: 16px/1.5 system-ui, sans-serif;
+  color: #17243b;
+  background: #f3f6fa;
+}
+main { max-width: 62rem; margin: 2rem auto; padding: 1.25rem; }
+h1, h2 { line-height: 1.15; }
+.label { color: #702a12; font-weight: 700; }
+form, nav { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; margin-block: 1rem; }
+label { display: grid; gap: .3rem; flex: 1 1 12rem; }
+input, textarea, button { font: inherit; }
+input, textarea { min-width: 0; padding: .5rem; border: 1px solid #6c7d91; border-radius: .25rem; }
+button { padding: .5rem .85rem; border: 1px solid #33568e; border-radius: .3rem; background: #e8f0fb; color: #17243b; cursor: pointer; }
+button:disabled { opacity: .56; cursor: not-allowed; }
+button:focus-visible, input:focus-visible, textarea:focus-visible, h2:focus-visible { outline: 3px solid #2e64b3; outline-offset: 3px; }
+.table-wrap { overflow: auto; }
+table { width: 100%; border-collapse: collapse; background: white; }
+td, th { text-align: left; padding: .45rem .7rem; border-bottom: 1px solid #d5dfeb; }
+#editor { background: white; padding: 1.15rem; border: 1px solid #d5dfeb; border-radius: .4rem; }
+label:has(textarea) { flex-basis: 100%; }
+[aria-live] { min-height: 1.5rem; }

@@ -33,7 +33,10 @@ sql = ["CREATE DATABASE synthetic_migration;", "USE synthetic_migration;",
             CHARACTER SET utf8mb4 NOT NULL) ENGINE=InnoDB;""",
        "INSERT INTO admin_state VALUES (1,%s);" % lit(json.dumps(fixture,ensure_ascii=False)),
        (here/"contacts_set_based.sql").read_text()]
-for name, plan in json.loads((w/"plans.json").read_text()).items():
+plans = json.loads((w/"plans.json").read_text())
+for name, plan in plans.items():
+    if name == "working_after":
+        continue
     query = plan["sql"] + " INTO OUTFILE '%s';" % (w/(name+".tsv"))
     sql.append("SET @src=%s;\nPREPARE preview FROM @src;" % lit(query))
     args = []
@@ -71,6 +74,12 @@ sql += [(here/"contacts_write_rehearsal.sql").read_text(),
            JOIN migration_contacts_v1 m ON m.ordinal=c.ordinal
            JOIN migration_contacts_journal_v1 j ON j.ordinal=c.ordinal
            WHERE c.ordinal=1;""" % (w/"write.tsv")]
+working = plans["working_after"]
+sql += ["SET @work_sql=%s;" % lit(working["sql"]+" INTO OUTFILE '%s';" % (w/"working-after.tsv")),
+        "PREPARE working_lookup FROM @work_sql;",
+        "SET @work_ordinal=%d;" % working["args"][0],
+        "EXECUTE working_lookup USING @work_ordinal;",
+        "DEALLOCATE PREPARE working_lookup;"]
 (w/"fixture.sql").write_text("\n".join(sql)+"\n")
 PY
 "$base/bin/mariadbd" --no-defaults --bootstrap --basedir="$base" --datadir="$work/data" \
@@ -93,5 +102,8 @@ assert "localContacts" not in meta and meta["deathCases"][0]["deceasedId"]=="ID_
 print("MariaDB rehearsal: prepared page, accent/literal prefix, ambiguous ID, ordinal and metadata OK")
 write=(w/"write.tsv").read_text().strip().split("\t")
 assert write==["1","0","2","Écrit\nen deux lignes".encode().hex().upper(),"[]","1","1","1"],write
+working = (w/"working-after.tsv").read_text().strip().split("\t",2)
+assert working[:2]==["1","2"], working
+assert json.loads(working[2].replace("\\\\n","\\n"))["notes"]=="Écrit\nen deux lignes"
 print("MariaDB write fixture: one winner, stale revision rejected, rollback and mirror untouched")
 PY

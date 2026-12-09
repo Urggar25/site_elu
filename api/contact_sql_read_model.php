@@ -6,8 +6,11 @@ declare(strict_types=1);
  * generate, de-duplicate or rewrite legacy IDs. An ordinal is unique within
  * this snapshot, not an identifier for live contacts.
  */
-function contact_sql_read_plan(array $request): array
+function contact_sql_read_plan(array $request, bool $workingCopy = false): array
 {
+    // The destination is a server-side choice, never selected by the request.
+    $table = $workingCopy ? 'migration_contacts_work_v1' : 'migration_contacts_v1';
+    $columns = $workingCopy ? 'ordinal, revision, payload' : 'ordinal, payload';
     $action = $request['action'] ?? 'page';
     if ($action === 'metadata') {
         contact_sql_only_keys($request, ['action']);
@@ -22,7 +25,7 @@ function contact_sql_read_plan(array $request): array
         $id = contact_sql_text($request['id'] ?? null, 'id', 768, false);
         return [
             'kind' => 'one',
-            'sql' => 'SELECT ordinal, payload FROM migration_contacts_v1 WHERE contact_id = ? ORDER BY ordinal LIMIT 2',
+            'sql' => "SELECT $columns FROM $table WHERE contact_id = ? ORDER BY ordinal LIMIT 2",
             'args' => [$id],
         ];
     }
@@ -31,7 +34,7 @@ function contact_sql_read_plan(array $request): array
         $ordinal = contact_sql_pos($request['ordinal'] ?? null, 'ordinal', 1, PHP_INT_MAX);
         return [
             'kind' => 'one',
-            'sql' => 'SELECT ordinal, payload FROM migration_contacts_v1 WHERE ordinal = ?',
+            'sql' => "SELECT $columns FROM $table WHERE ordinal = ?",
             'args' => [$ordinal],
         ];
     }
@@ -59,7 +62,7 @@ function contact_sql_read_plan(array $request): array
     return [
         'kind' => 'page',
         'limit' => $limit,
-        'sql' => 'SELECT ordinal, payload FROM migration_contacts_v1 WHERE ' . implode(' AND ', $where)
+        'sql' => "SELECT $columns FROM $table WHERE " . implode(' AND ', $where)
                . ' ORDER BY ordinal LIMIT ?',
         'args' => $args,
     ];
@@ -149,5 +152,10 @@ function contact_sql_record(array $row): string
     if (!preg_match('/^[1-9][0-9]*$/D', $ordinal)) {
         throw new UnexpectedValueException('Ordinal SQL invalide.');
     }
-    return '{"ordinal":"' . $ordinal . '","contact":' . contact_sql_object($row['payload']) . '}';
+    $revision = '';
+    if (isset($row['revision'])) {
+        $revision = ',"revision":"' . contact_sql_pos($row['revision'], 'revision', 1, PHP_INT_MAX) . '"';
+    }
+    return '{"ordinal":"' . $ordinal . '"' . $revision
+        . ',"contact":' . contact_sql_object($row['payload']) . '}';
 }
