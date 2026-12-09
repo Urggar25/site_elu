@@ -27,3 +27,60 @@ Ce test utilise un répertoire temporaire privé et ne démarre aucun service r�
 3. Développer et tester les lectures et écritures applicatives sur SQL, désactivées par défaut. Interdire toute bascule où un chemin continuerait à écrire une copie différente. Les fonctions de filtre, de sélection et d'envoi doivent garder le même sens. Chiffrer temps de requête, volume, mémoire et taille sur disque avant de décider du créneau.
 4. Avant la production, obtenir un feu vert sur la procédure, la fenêtre et le retour arrière. Rejouer la migration à partir d'une source cohérente, avec suspension explicite des écritures ou une capture validée des changements. Ne pas supprimer le JSON d'origine.
 5. Pour pouvoir revenir en arrière **après** la réouverture des écritures, valider une stratégie de report de toutes les nouvelles écritures (ou maintenir les écritures suspendues jusqu'à validation). Revenir à un JSON ancien sans ce report perdrait les changements post-bascule.
+
+## Aperçu SQL en lecture seule (non branché au site)
+
+Le contrat d'aperçu sépare les métadonnées administratives des contacts. Il est
+désactivé par défaut et n'est pas appelé par l'interface actuelle. Sur une copie
+isolée dont le nom de base se termine par `_migration`, l'administrateur peut
+l'autoriser explicitement avec `SITE_SQL_CONTACT_PREVIEW = true` dans le fichier
+privé de configuration. Ne pas activer ce mode sur le site en ligne.
+
+Après restauration et installation du miroir, l'endpoint
+`POST api/contact_sql_preview.php` exige la session d'un modérateur ou d'un rôle
+supérieur, et un corps JSON. Toutes les actions sont des lectures, sans cache :
+
+- `{"action":"metadata"}` : état administratif sans `localContacts`.
+- `{"action":"page","limit":50,"after":"0","city":"Lure"}` : pagination
+  par ordinal, au plus 200 fiches ; filtres facultatifs `city`,
+  `firstNamePrefix` et `lastNamePrefix`. Réutiliser `nextCursor` avec les
+  mêmes filtres ; sa valeur `null` signifie la fin.
+- `{"action":"by-id","id":"ID_123"}` : recherche exacte, 409 si plusieurs
+  fiches partagent l'identifiant historique. Aucune sélection arbitraire.
+- `{"action":"by-ordinal","ordinal":"2"}` : fiche exacte dans **cette**
+  photographie. Un ordinal n'est pas un identifiant métier durable.
+
+Ce sous-ensemble ne remplace pas encore le filtrage actuel, la sélection globale,
+l'import, les envois ni les écritures. En particulier, le JavaScript historique
+reconstruit des identifiants déterministes à partir des champs de la fiche en
+parcourant les contacts dans l'ordre et réécrit certaines références lors du
+chargement. Avant de brancher l'interface, répertorier ces correspondances sans
+écraser les identifiants source, traiter les références ambiguës et tester les
+liens décès/agenda/tâches/campagnes. Tester aussi les rôles via HTTP sur
+l'environnement restauré ; le test local vérifie le contrat et le SQL, pas un
+navigateur authentifié.
+
+Test reproductible sans réseau ni données réelles :
+
+    bash migration/rehearse_read_model.sh /chemin/absolu/vers/mariadb-12.3.4-linux-systemd-x86_64
+
+## Audit des identifiants avant de rediriger les liens
+
+Sur la copie restaurée et figée, exporter en local des lignes brutes, sans
+en-tête, séparées par une tabulation, dans l'ordre de la photographie :
+`SELECT ordinal, HEX(payload) FROM migration_contacts_v1 ORDER BY ordinal`.
+Exporter séparément le JSON administratif **sans** contacts avec
+`SELECT JSON_REMOVE(state_json, '$.localContacts') FROM admin_state WHERE id=1`.
+Conserver ces fichiers dans un emplacement privé du serveur ou du poste
+autorisés, sans transfert vers GitHub ni vers un service tiers. Exécuter :
+
+    node migration/contact_identity_audit.cjs contacts.tsv metadata.json
+
+Seuls les nombres sont affichés. L'audit applique les fonctions historiques du
+client pour calculer les identifiants, mais ne réécrit aucune fiche ni
+référence. Il recense les changements d'identifiant et les liens résolus,
+ambigus ou manquants, notamment décès et destinataires, agenda et présences,
+campagnes, tâches, listes enregistrées et institutions. Une ambiguïté doit être
+résolue sans supprimer de fiche ; ne jamais choisir arbitrairement le dernier
+identifiant historique. Rejouer l'audit après modification des fonctions de
+normalisation ou si une nouvelle photographie est utilisée.
