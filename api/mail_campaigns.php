@@ -2,6 +2,11 @@
 declare(strict_types=1);
 require __DIR__ . '/config.php';
 
+// No delivery or legacy recipient resolution from the isolated SQL screen mode.
+if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true) {
+    json_response(['ok'=>false,'error'=>'Campagnes désactivées pendant la recette SQL.'],409);
+}
+
 // Envois transactionnels en masse via Brevo. Clé API et adresse expéditrice UNIQUEMENT côté serveur.
 function mailer_db(): PDO { ensure_database_schema(); return db(); }
 function mailer_setup(): void {
