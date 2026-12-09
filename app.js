@@ -2,7 +2,7 @@ const STORAGE_KEY = "emeric-salmon-site-v3";
 const SESSION_KEY = "emeric-salmon-current-user";
 const ADMIN_STORAGE_KEY = "emeric-salmon-admin-v2";
 const LEGACY_STORAGE_KEYS = ["emeric-sallmon-site-v3", "emeric-salmon-site-v2", "emeric-salmon-admin-v1"];
-const ASSET_VERSION = "20261209-sql-screen-v1";
+const ASSET_VERSION = "20261209-sql-screen-v2";
 const API_BASE = "api";
 const EVENT_PHOTO_FOLDER_ID = "photos-evenements";
 const IS_LOCAL_MODE = ["localhost", "127.0.0.1", ""].includes(window.location.hostname) || window.location.protocol === "file:";
@@ -1444,7 +1444,12 @@ async function performAdminApiRequest(method = "GET", payload = null) {
 
 function adminApiRequest(method = "GET", payload = null) {
   if (method !== "POST") return performAdminApiRequest(method, payload);
-  const request = adminSaveQueue.then(() => performAdminApiRequest(method, payload));
+  const sqlMode=sqlContactScreen.active;
+  const expectedVersion=adminStateVersion;
+  const request = adminSaveQueue.then(() => {
+    if(sqlMode!==sqlContactScreen.active)throw new Error("Le mode de stockage a changé. Rechargez la page.");
+    return sqlMode?sqlScreenSaveMetadata(payload,expectedVersion):performAdminApiRequest(method,payload);
+  });
   adminSaveQueue = request.catch(() => undefined);
   return request;
 }
@@ -1490,6 +1495,7 @@ async function loadAdminUsersFromApi() {
 }
 
 async function synchronizeAdminNow() {
+  if(sqlContactScreen.active){await loadAdminStateFromApi();return;}
   await persistAdminState("synchronisation", "sync", "Synchronisation manuelle");
   if (activeAdminSection === "users") {
     adminUsersLoaded = false;
