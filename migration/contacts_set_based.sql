@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS migration_contacts_v1 (
 INSERT INTO migration_contacts_v1
     (ordinal, contact_id, first_name, last_name, city, payload)
 SELECT j.ordinal,
-    CASE WHEN OCTET_LENGTH(JSON_UNQUOTE(JSON_EXTRACT(j.payload,'$.id'))) <= 768
+    CASE WHEN JSON_TYPE(JSON_EXTRACT(j.payload,'$.id')) IN ('STRING', 'INTEGER')
+              AND OCTET_LENGTH(JSON_UNQUOTE(JSON_EXTRACT(j.payload,'$.id'))) <= 768
         THEN JSON_UNQUOTE(JSON_EXTRACT(j.payload,'$.id')) ELSE NULL END,
     LEFT(JSON_UNQUOTE(JSON_EXTRACT(j.payload,'$.firstName')),255),
     LEFT(JSON_UNQUOTE(JSON_EXTRACT(j.payload,'$.lastName')),255),

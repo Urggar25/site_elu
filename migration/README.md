@@ -29,3 +29,7 @@ Cette branche ne modifie aucun chemin de production. Elle construit un stockage 
 ## Retour arrière de cette phase
 
 Aucun changement de code applicatif ni de source historique. Les tables miroir peuvent rester inutilisées; aucune suppression nécessaire. Les sauvegardes restent hors dépôt et hors web. Pour une future bascule active, le retour arrière doit être conçu séparément.
+
+## Répétition automatique sur données fictives
+
+Voir [la procédure de répétition et de bascule](ROLLOUT.md). Le test local ne modifie ni ne contacte aucune base réelle.
