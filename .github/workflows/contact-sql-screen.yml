@@ -1,5 +1,15 @@
 name: Contacts SQL - checks
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'api/**'
+      - 'app.js'
+      - 'contact-sql-screen.js'
+      - 'bulk-contact-update.js'
+      - 'contact-encoding-repair.js'
+      - 'migration/**'
+      - '.github/workflows/contact-sql-screen.yml'
   pull_request:
     paths:
       - 'api/**'
