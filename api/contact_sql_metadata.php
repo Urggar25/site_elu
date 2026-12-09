@@ -129,7 +129,7 @@ function sql_admin_save_compact(PDO $db,array $changes,string $version,array $ac
 /** Compact-only collections whose existing screens do not mutate contacts or their references. */
 function sql_screen_independent_keys(): array
 {
-    return ['documents','documentFolders','mailTemplates','mobileAdminMenu','parliamentWork','calendarEvents','calendarEventCategories','campaignEvents','permanenceRequests','teamTasks','localFolders','teamFolders','permanenceKeywords'];
+    return ['documents','documentFolders','mailTemplates','mobileAdminMenu','parliamentWork','calendarEvents','calendarEventCategories','campaignEvents','permanenceRequests','teamTasks','localFolders','teamFolders','permanenceKeywords','savedContactSearches'];
 }
 
 function sql_screen_save_independent(PDO $db,array $changes,string $version,array $actor): string
@@ -157,7 +157,7 @@ function sql_screen_save_independent(PDO $db,array $changes,string $version,arra
         if (!is_string($current)||!hash_equals($current,$version)) throw new SqlAdminMetadataConflict('État modifié par un autre utilisateur. Rechargez la page.');
         // Validate only newly introduced contact references. Existing unresolved links
         // are preserved, not silently deleted or redirected by an unrelated edit.
-        $referenceKeys=['calendarEvents','campaignEvents','permanenceRequests','teamTasks'];
+        $referenceKeys=['calendarEvents','campaignEvents','permanenceRequests','teamTasks','savedContactSearches'];
         $readOld=$db->prepare('SELECT JSON_EXTRACT(state_json,?) FROM migration_admin_metadata_v1 WHERE id=1');
         $lookup=$db->prepare('SELECT COUNT(*) FROM migration_contact_alias_v1 a JOIN migration_contacts_work_v1 c ON c.ordinal=a.ordinal WHERE a.alias_id=? AND c.retired=0');
         foreach ($referenceKeys as $key) {
@@ -171,6 +171,18 @@ function sql_screen_save_independent(PDO $db,array $changes,string $version,arra
                 $matches=(int)$lookup->fetchColumn();
                 $lookup->closeCursor();
                 if ($matches!==1) throw new InvalidArgumentException('Nouvelle référence contact absente ou ambiguë.');
+            }
+        }
+        if (isset($changes['savedContactSearches'])) {
+            $candidate=['savedContactSearches'=>$changes['savedContactSearches']];
+            $oldState=json_decode((string)$db->query('SELECT state_json FROM migration_admin_metadata_v1 WHERE id=1')->fetchColumn(),true,512,JSON_THROW_ON_ERROR);
+            $candidate += $oldState;
+            $seen=[];
+            foreach ($changes['savedContactSearches'] as $list) {
+                if (isset($seen[$list['id']])) throw new InvalidArgumentException('Identifiant de liste en double.');
+                $seen[$list['id']]=true;
+                $args=[];
+                contact_screen_saved_predicate($list['id'],$candidate,$args);
             }
         }
         $stmt=$db->prepare("UPDATE migration_admin_metadata_v1 SET state_json=JSON_SET(state_json,"
@@ -219,6 +231,9 @@ function sql_screen_business_references(string $collection,array $items): array
             foreach ($item['participants']??[] as $row) $add($owner,$row['contactId']??null);
         } elseif ($collection==='permanenceRequests') $add($owner,$item['contactId']??null);
         elseif ($collection==='teamTasks') $add($owner,$item['linkedContactId']??null);
+        elseif ($collection==='savedContactSearches') {
+            foreach (['includeIds','excludeIds','snapshotIds'] as $field) foreach ($item[$field]??[] as $id) $add($owner.'/'.$field,$id);
+        }
     }
     return $result;
 }
