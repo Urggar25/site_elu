@@ -376,6 +376,7 @@ function normalizeAdminState(value) {
     return normalized;
   }) : [];
   const remapContactId = (id) => contactIdMap.get(id) || id;
+  const normalizedContactsById = new Map(contacts.map(contact => [contact.id, contact]));
   const permanenceRequests = normalizePermanence(value.permanenceRequests || []).map((item) => ({ ...item, contactId: remapContactId(item.contactId) }));
   const teamTasks = normalizeTasks(value.teamTasks || []).map((item) => ({ ...item, linkedContactId: remapContactId(item.linkedContactId) }));
   const calendarEvents = normalizeCalendarEvents(value.calendarEvents || []).map((item) => ({ ...item, contactIds: [...new Set(item.contactIds.map(remapContactId))], attendanceByDate: Object.fromEntries(Object.entries(item.attendanceByDate).map(([day, rows]) => [day, [...new Map(rows.map((row) => [remapContactId(row.contactId), { ...row, contactId: remapContactId(row.contactId) }])).values()]])) }));
@@ -383,7 +384,7 @@ function normalizeAdminState(value) {
     ...item,
     id: item.id || crypto.randomUUID(),
     deceasedId: remapContactId(item.deceasedId),
-    deathDate: validDeathDate(item.deathDate) || validDeathDate(contacts.find((contact) => contact.id === remapContactId(item.deceasedId))?.deathDateApprox) || "",
+    deathDate: validDeathDate(item.deathDate) || validDeathDate(normalizedContactsById.get(remapContactId(item.deceasedId))?.deathDateApprox) || "",
     status: item.status || "ouvert",
     notes: item.notes || "",
     history: Array.isArray(item.history) ? item.history : [],
@@ -1381,7 +1382,6 @@ function saveAdminState(action = "mise a jour", target = "administration", detai
   addActivity(action, target, detail);
   resetContactLookupCaches();
   persistAdminState(action, target, detail, previousState);
-  renderAdmin();
 }
 
 async function wait(milliseconds) {
@@ -1401,7 +1401,7 @@ function adminApiError(response, data, raw = "") {
 async function performAdminApiRequest(method = "GET", payload = null) {
   const bodyPayload = payload ? prepareAdminApiPayload(payload) : null;
   const body = bodyPayload ? JSON.stringify(bodyPayload) : undefined;
-  const retryDelays = [0, 500, 1500];
+  const retryDelays = method === "GET" ? [0, 500, 1500] : [0];
   let lastError = null;
   for (let attempt = 0; attempt < retryDelays.length; attempt += 1) {
     if (retryDelays[attempt]) await wait(retryDelays[attempt]);
@@ -1412,12 +1412,13 @@ async function performAdminApiRequest(method = "GET", payload = null) {
         headers: bodyPayload ? { "Content-Type": "application/json" } : {},
         body
       });
-      const raw = await response.text();
+      let raw = "";
       let data = {};
-      try {
-        data = raw ? JSON.parse(raw) : {};
-      } catch {
-        data = {};
+      if (response.ok && response.headers.get("content-type")?.includes("application/json")) {
+        data = await response.json();
+      } else {
+        raw = await response.text();
+        try { data = raw ? JSON.parse(raw) : {}; } catch { data = {}; }
       }
       if (!response.ok || data.ok === false) {
         const error = adminApiError(response, data, raw);
@@ -2302,7 +2303,7 @@ async function loadCommunesMap() {
     return;
   }
   try {
-    const response = await fetch(`assets/communes-70-haute-saone.geojson?v=${ASSET_VERSION}`, { cache: "no-store" });
+    const response = await fetch(`assets/communes-70-haute-saone.geojson?v=${ASSET_VERSION}`);
     communesGeojson = await response.json();
   } catch {
     communesGeojson = null;
@@ -2318,9 +2319,10 @@ function communeNames() {
 }
 
 function renderCommuneDatalist() {
-  document.querySelectorAll("[data-communes-datalist]").forEach((target) => {
-    target.innerHTML = communeNames().map((commune) => `<option value="${attr(commune)}"></option>`).join("");
-  });
+  const targets = document.querySelectorAll("[data-communes-datalist]");
+  if (!targets.length) return;
+  const html = communeNames().map((commune) => `<option value="${attr(commune)}"></option>`).join("");
+  targets.forEach(target => { if (target.innerHTML !== html) target.innerHTML = html; });
 }
 
 function renderMap() {
@@ -4119,6 +4121,22 @@ function contactMatchesFilters(contact, filters, fieldsById) {
   return filters.fieldJoinMode==="OR"?(!tests.length||tests.some(Boolean)):tests.every(Boolean);
 }
 
+function contactActivityIds(kind) {
+  const ids = new Set();
+  if (["campaign", "attendance", "absence"].includes(kind)) {
+    for (const event of adminState.campaignEvents || []) for (const participant of event.participants || []) {
+      if (kind === "campaign" || participant.status === (kind === "attendance" ? "attended" : "absent")) ids.add(participant.contactId);
+    }
+  } else if (kind === "calendar") {
+    for (const event of adminState.calendarEvents || []) for (const id of event.contactIds || []) ids.add(id);
+  } else if (kind === "task") {
+    for (const task of adminState.teamTasks || []) ids.add(task.linkedContactId);
+  } else if (kind === "permanence") {
+    for (const item of adminState.permanenceRequests || []) ids.add(item.contactId);
+  } else return null;
+  return ids;
+}
+
 function filteredContacts(filters = contactSearchFilters()) {
   if (arguments.length === 0 && adminFilters.activeSavedContactSearchId) {
     const searches = normalizeSavedContactSearches(adminState.savedContactSearches);
@@ -4126,8 +4144,33 @@ function filteredContacts(filters = contactSearchFilters()) {
     if (active?.sourceIds?.length||active?.isSnapshot||["manual","hybrid"].includes(active?.listType)) return savedSearchContacts(active, searches).filter(c=>filters.includeDeceased||!isContactDeceased(c));
   }
   const fieldsById = new Map(contactFields().map((field) => [field.id, field]));
-  const results=adminState.localContacts.filter(c=>c.entityType!=="institution"&&(filters.includeDeceased===true||filters.includeDeceased==="1"||!isContactDeceased(c))&&contactMatchesFilters(c,filters,fieldsById));
-  if(filters.sortBy){const key=filters.sortBy,d=filters.sortOrder==="desc"?-1:1;results.sort((a,b)=>d*String(a[key]||"").localeCompare(String(b[key]||""),"fr",{sensitivity:"base",numeric:true}));}
+  const query = normalizeName(filters.q || "");
+  const wanted = normalizedContactKeywordIds(filters.keywordIds);
+  const excluded = normalizedContactKeywordIds(filters.keywordExcludeIds);
+  const rules = Object.entries(filters.fields || {}).map(([id, value]) => ({field: fieldsById.get(id), value, op: filters.ops?.[id] || "contains"}));
+  normalizeContactExtraRules(filters.extraRules).forEach(rule => {
+    const field = fieldsById.get(rule.field);
+    if (field) rules.push({field, value: rule.value, op: rule.op});
+  });
+  const activityIds = contactActivityIds(filters.activityKind);
+  const includeDeceased = filters.includeDeceased === true || filters.includeDeceased === "1";
+  const results = adminState.localContacts.filter(contact => {
+    if (contact.entityType === "institution" || (!includeDeceased && isContactDeceased(contact))) return false;
+    if (activityIds && !activityIds.has(contact.id)) return false;
+    if (query && !contactSearchText(contact).includes(query)) return false;
+    if (wanted.length || excluded.length) {
+      const actual = new Set(contactKeywordValues(contact).map(slugify));
+      if (excluded.some(id => actual.has(id))) return false;
+      if (wanted.length && !(filters.keywordMode === "AND" ? wanted.every(id => actual.has(id)) : wanted.some(id => actual.has(id)))) return false;
+    }
+    const match = rule => !rule.field || contactRuleMatch(contact, rule.field, rule.value, rule.op);
+    return filters.fieldJoinMode === "OR" ? (!rules.length || rules.some(match)) : rules.every(match);
+  });
+  if (filters.sortBy) {
+    const key = filters.sortBy, direction = filters.sortOrder === "desc" ? -1 : 1;
+    const collator = new Intl.Collator("fr", {sensitivity:"base", numeric:true});
+    results.sort((a,b) => direction * collator.compare(String(a[key] || ""), String(b[key] || "")));
+  }
   return results;
 }
 
@@ -4967,7 +5010,7 @@ function renderContacts() {
   const selected = contacts.find(contact=>contact.id===selectedContactId) || contacts[0];
   selectedContactId = selected?.id || "";
   const selectedCount = allFilteredSelected ? contacts.length : selectedContactIds.size;
-  const selectedInResults = allFilteredSelected ? contacts.length : contacts.filter((contact) => selectedContactIds.has(contact.id)).length;
+  const selectedInResults = allFilteredSelected ? contacts.length : selectedContactIds.size ? contacts.reduce((count, contact) => count + Number(selectedContactIds.has(contact.id)), 0) : 0;
   const activeList = normalizeSavedContactSearches(adminState.savedContactSearches).find(item=>item.id===adminFilters.activeSavedContactSearchId);
   const activeListError = activeList?savedListPreview(activeList,normalizeSavedContactSearches(adminState.savedContactSearches)).error:"";
   return `<div class="contacts-admin contact-search-page">
@@ -10596,7 +10639,7 @@ async function refreshSharedState() {
 
 function startStateSynchronization() {
   if (stateSyncTimer) return;
-  stateSyncTimer = window.setInterval(refreshSharedState, 10000);
+  stateSyncTimer = window.setInterval(refreshSharedState, 30000);
 }
 
 stateSyncChannel?.addEventListener("message", () => refreshSharedState());
