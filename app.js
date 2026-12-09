@@ -1671,7 +1671,12 @@ async function saveAdminEntityUpdates(entityUpdates, operation = "mise a jour", 
   addActivity(operation, target, detail);
   resetContactLookupCaches();
   try {
-    await adminApiRequest("POST", { operation, target, detail, entityUpdates });
+    const updates = entityUpdates.map(update => {
+      const old = previousState?.[update.collection]?.find(row => row.id === update.lookupId);
+      return update.collection === "deathCases" && old ? { ...update, expectedUpdatedAt: old.updatedAt || "" } : update;
+    });
+    const result = await adminApiRequest("POST", { operation, target, detail, entityUpdates: updates });
+    if (result.verified !== true) throw new Error("Sauvegarde non vérifiée par le serveur.");
     adminSyncStatus = "synced";
     adminSyncMessage = "Donnees sauvegardees en base.";
     stateSyncChannel?.postMessage({ type: "admin", version: adminStateVersion });
@@ -7462,6 +7467,9 @@ async function createDeathCase(form) {
   const data = new FormData(form);
   const contact = contactById(data.get("deceasedId"));
   if (!contact) return;
+  if (adminStateSaveCount) { showToast("Une sauvegarde est déjà en cours."); return; }
+  const existing = adminState.deathCases.find(row => row.deceasedId === contact.id);
+  if (existing) { selectedDeathCaseId = existing.id; renderAdmin(); showToast("Un dossier existe déjà pour ce défunt."); return; }
   const rawDate = String(data.get("deathDate") || "").trim();
   const deathDate = validDeathDate(rawDate) || (!rawDate ? validDeathDate(contact.deathDateApprox) : "");
   if (rawDate && !deathDate) { showToast("Date de décès invalide. Vérifiez le jour, le mois et l'année."); return; }
@@ -7479,6 +7487,7 @@ async function createDeathCase(form) {
 }
 
 async function updateDeathCase(caseId, form) {
+  if (adminStateSaveCount) { showToast("Une sauvegarde est déjà en cours."); return; }
   const previousState = cloneAdminState();
   const deathCase = adminState.deathCases.find((item) => item.id === caseId);
   if (!deathCase) return;
@@ -7493,36 +7502,45 @@ async function updateDeathCase(caseId, form) {
   deathCase.notes = data.get("notes") || "";
   deathCase.updatedAt = new Date().toISOString();
   ensureDeathContactMetadata(contact, deathCase.deathDate);
-  const updates = [adminEntityUpdate("deathCases", deathCase, { insertIfMissing: true })];
+  const updates = [adminEntityUpdate("deathCases", deathCase)];
   if (contact) updates.push(adminEntityUpdate("localContacts", contact));
   await saveAdminEntityUpdates(updates, "modification", "dossier deces", deathCaseName(deathCase), previousState);
 }
 
-function deleteDeathCase(caseId) {
+async function deleteDeathCase(caseId) {
+  if (adminStateSaveCount) { showToast("Une sauvegarde est déjà en cours."); return; }
+  const previousState = cloneAdminState();
   const deathCase = adminState.deathCases.find((item) => item.id === caseId);
   adminState.deathCases = adminState.deathCases.filter((item) => item.id !== caseId);
   if (selectedDeathCaseId === caseId) selectedDeathCaseId = "";
-  saveAdminState("suppression", "dossier deces", deathCase ? deathCaseName(deathCase) : caseId);
+  if (deathCase) await saveAdminEntityUpdates([{ collection: "deathCases", id: caseId, lookupId: caseId, remove: true }], "suppression", "dossier deces", deathCaseName(deathCase), previousState);
 }
 
-function addRelative(caseId, form) {
+async function addRelative(caseId, form) {
+  if (adminStateSaveCount) { showToast("Une sauvegarde est déjà en cours."); return; }
+  const previousState = cloneAdminState();
   const deathCase = adminState.deathCases.find((item) => item.id === caseId);
   if (!deathCase) return;
   const data = new FormData(form);
   const relation = String(data.get("relation") || "").trim().slice(0, 160);
+  if (!contactById(data.get("contactId"))) { showToast("Sélectionnez un destinataire."); return; }
+  if (deathCaseRelatives(deathCase).some(row => row.contactId === data.get("contactId"))) { showToast("Ce destinataire existe déjà."); return; }
   deathCase.relatives = deathCase.relatives || [];
+  deathCase.updatedAt = new Date().toISOString();
   deathCase.relatives.push({ id: crypto.randomUUID(), contactId: data.get("contactId"), relation: relation || "proche", templateId: data.get("templateId") || adminState.deathEmailTemplates[0]?.id || "", sentAt: "", responseStatus: "pending", respondedAt: "" });
   adminFilters.deathAddOpen = false;
   if (adminFilters.contactPickers) delete adminFilters.contactPickers[`death-relative-${caseId}`];
-  saveAdminState("ajout proche", "dossier deces", data.get("contactId"));
+  await saveAdminEntityUpdates([adminEntityUpdate("deathCases", deathCase)], "ajout proche", "dossier deces", data.get("contactId"), previousState);
 }
 
-function deleteDeathRelative(caseId, relativeId) {
+async function deleteDeathRelative(caseId, relativeId) {
+  if (adminStateSaveCount) { showToast("Une sauvegarde est déjà en cours."); return; }
+  const previousState = cloneAdminState();
   const deathCase = adminState.deathCases.find((item) => item.id === caseId);
   if (!deathCase) return;
   deathCase.relatives = deathCaseRelatives(deathCase).filter((relative) => relative.id !== relativeId);
   deathCase.updatedAt = new Date().toISOString();
-  saveAdminState("suppression destinataire", "dossier deces", deathCaseName(deathCase));
+  await saveAdminEntityUpdates([adminEntityUpdate("deathCases", deathCase)], "suppression destinataire", "dossier deces", deathCaseName(deathCase), previousState);
 }
 
 function createDeathRelation(form) {
@@ -7582,6 +7600,7 @@ function deathCondolenceNote(deathCase, relative = {}) {
 }
 
 async function markDeathLetterGenerated(caseId, relativeId) {
+  if (adminStateSaveCount) { showToast("Une sauvegarde est déjà en cours."); return; }
   const deathCase = adminState.deathCases.find((item) => item.id === caseId);
   const relative = deathCase?.relatives?.find((item) => item.id === relativeId);
   if (!deathCase || !relative) return;
@@ -7594,12 +7613,13 @@ async function markDeathLetterGenerated(caseId, relativeId) {
   deathCase.updatedAt = now;
   const contact = contactById(relative.contactId);
   addContactNote(contact, deathCondolenceNote(deathCase, relative));
-  const updates = [adminEntityUpdate("deathCases", deathCase, { insertIfMissing: true })];
+  const updates = [adminEntityUpdate("deathCases", deathCase)];
   if (contact) updates.push(adminEntityUpdate("localContacts", contact));
   await saveAdminEntityUpdates(updates, "envoi courrier", "dossier deces", contactDisplayName(contact || {}), previousState);
 }
 
 async function markDeathResponse(caseId, relativeId) {
+  if (adminStateSaveCount) { showToast("Une sauvegarde est déjà en cours."); return; }
   const deathCase = adminState.deathCases.find((item) => item.id === caseId);
   const relative = deathCase?.relatives?.find((item) => item.id === relativeId);
   if (!deathCase || !relative) return;
@@ -7611,7 +7631,7 @@ async function markDeathResponse(caseId, relativeId) {
   relative.respondedAt = answered ? now : "";
   deathCase.updatedAt = now;
   if (answered) addContactNote(contact, `Reponse recue au courrier deces pour ${deathCaseName(deathCase)} le ${formatDate(now.slice(0, 10))}`, true);
-  const updates = [adminEntityUpdate("deathCases", deathCase, { insertIfMissing: true })];
+  const updates = [adminEntityUpdate("deathCases", deathCase)];
   if (contact) updates.push(adminEntityUpdate("localContacts", contact));
   await saveAdminEntityUpdates(updates, "reponse courrier", "dossier deces", contactDisplayName(contact || {}), previousState);
 }
@@ -10206,7 +10226,7 @@ document.addEventListener("submit", async (event) => {
   const deathCaseUpdate = form.closest("[data-death-case-update]");
   if (deathCaseUpdate) { event.preventDefault(); await updateDeathCase(deathCaseUpdate.dataset.deathCaseUpdate, deathCaseUpdate); return; }
   const relativeAdd = form.closest("[data-death-relative-add]");
-  if (relativeAdd) { event.preventDefault(); addRelative(relativeAdd.dataset.deathRelativeAdd, relativeAdd); return; }
+  if (relativeAdd) { event.preventDefault(); await addRelative(relativeAdd.dataset.deathRelativeAdd, relativeAdd); return; }
   const specialLetterCreate = form.closest("[data-special-letter-create]");
   if (specialLetterCreate) { event.preventDefault(); createSpecialLetter(specialLetterCreate); return; }
   const deathRelationCreate = form.closest("[data-death-relation-create]");
