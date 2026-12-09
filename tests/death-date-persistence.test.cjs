@@ -8,13 +8,9 @@ const source = fs.readFileSync(path.join(__dirname, "../app.js"), "utf8");
 function extract(name) {
   const start = source.indexOf("function " + name + "(");
   assert(start >= 0, name + " missing");
-  const brace = source.indexOf("{", start);
-  let depth = 0;
-  for (let i = brace; i < source.length; i++) {
-    if (source[i] === "{") depth++;
-    if (source[i] === "}" && --depth === 0) return source.slice(start, i + 1);
-  }
-  throw new Error("Unterminated " + name);
+  const end = source.indexOf("\n}", start);
+  assert(end > start, name + " unterminated");
+  return source.slice(start, end + 2);
 }
 const contacts = [{ id: "c1", deathDateApprox: "2026-11-28" }];
 const context = { contactById: id => contacts.find(c => c.id === id), Date };
@@ -26,7 +22,7 @@ assert.equal(context.validDeathDate(""), "");
 assert.equal(context.deathCaseDate({ deceasedId: "c1", deathDate: "" }), "2026-11-28");
 assert.equal(context.deathCaseDate({ deceasedId: "c1", deathDate: "2026-11-27" }), "2026-11-27");
 assert.equal(context.deathCaseDate({ deceasedId: "unknown", deathDate: "" }), "");
-assert.match(source, /deathDate: validDeathDate\(item\.deathDate\) \|\| validDeathDate\(contacts\.find/);
+assert.match(source, /deathDate: validDeathDate\(item\.deathDate\) \|\| validDeathDate\(normalizedContactsById\.get/);
 assert.match(source, /const item = \{ id: crypto\.randomUUID\(\), deceasedId: contact\.id, deathDate,/);
 assert.match(source, /!rawDate \? deathCaseDate\(deathCase, contact\)/);
 console.log("Death date preservation tests: OK");

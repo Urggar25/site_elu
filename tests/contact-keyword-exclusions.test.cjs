@@ -35,6 +35,7 @@ assert.match(html,/name="keywordIds"/);
 assert.match(html,/name="keywordExcludeIds"/);
 assert.match(app,/filters\.keywordExcludeIds = normalizedContactKeywordIds\(new FormData\(form\)\.getAll\("keywordExcludeIds"\)\)/);
 assert.match(app,/keywordExcludeIds:filters\.keywordExcludeIds/);
-assert.match(app,/filters\.includeDeceased\|\|!isContactDeceased\(contact\)/);
+assert.match(app,/filters\.includeDeceased\|\|!isContactDeceased\(c\)/);
+assert.match(app,/\(!includeDeceased && isContactDeceased\(contact\)\)/);
 assert.match(app,/SUPPRIMER /);
 console.log("Contact keyword inclusions/exclusions and bulk-deletion safeguards: OK");

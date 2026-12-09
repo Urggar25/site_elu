@@ -7,16 +7,12 @@ const names = ["isDeathKeyword","contactHasDeathKeyword","ensureDeathContactMeta
 const functions = names.map(name => {
   const start = source.indexOf("function " + name + "(");
   assert(start >= 0, name + " must exist");
-  const brace = source.indexOf("{", start);
-  let depth = 0, end = brace;
-  for (; end < source.length; end++) {
-    if (source[end] === "{") depth++;
-    if (source[end] === "}" && --depth === 0) { end++; break; }
-  }
-  return source.slice(start, end);
+  const end = source.indexOf("\n}", start);
+  assert(end > start, name + " unterminated");
+  return source.slice(start, end + 2);
 });
 const ctx = {
-  normalizeName: value => String(value || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").toLowerCase(),
+  normalizeName: value => String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase(),
   contactKeywordValues: contact => [...(contact.keywords || []), ...(contact.tags || [])],
   Date
 };
