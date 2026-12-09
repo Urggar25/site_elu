@@ -412,7 +412,8 @@ function contact_screen_lookup(PDO $db,array $ids): array {
 
 
 /** Compile a saved list into SQL membership, without materializing contact payloads. */
-function contact_screen_saved_predicate(string $id,array $metadata,array &$args,array $visiting=[],int &$budget=0): string {
+function contact_screen_saved_predicate(string $id,array $metadata,array &$args,array $visiting=[],?int &$budget=null): string {
+    if ($budget===null) $budget=0;
     if (++$budget>100||count($visiting)>16||isset($visiting[$id])) throw new InvalidArgumentException('Dépendance de liste trop complexe ou circulaire.');
     $item=null;
     foreach ($metadata['savedContactSearches']??[] as $candidate) if (($candidate['id']??null)===$id) {$item=$candidate;break;}
@@ -446,6 +447,7 @@ function contact_screen_saved_predicate(string $id,array $metadata,array &$args,
     $raw=$item['filters']??[];
     $norm=static function($v): string {
         $v=(string)$v;
+        if (!class_exists('Normalizer') && preg_match('/[^\\x00-\\x7f]/',$v)) throw new InvalidArgumentException('Extension intl requise pour les critères accentués.');
         if (class_exists('Normalizer')) $v=preg_replace('/[\\x{0300}-\\x{036f}]/u','',Normalizer::normalize($v,Normalizer::FORM_D));
         return trim(preg_replace('/[^a-z0-9]+/',' ',strtolower($v)));
     };
