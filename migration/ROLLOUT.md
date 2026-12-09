@@ -330,3 +330,24 @@ l'ancien code après des écritures SQL ne suffit pas. Le mécanisme de
 report inverse et le verrou commun à toutes les API ne sont pas encore
 implémentés. **Aucune commande de bascule de production n'est autorisée
 par cette étape.**
+
+## Opérations de masse en mode SQL
+
+`api/contact_sql_bulk.php`, appelé par `admin.php?action=sql-screen` (actions
+`bulk-*` et `repair-*`), couvre la suppression d'une sélection, la liste manuelle
+créée depuis une sélection, les mots-clés en masse et la réparation de
+l'encodage. Le périmètre (sélection, résultats, liste, base) est recalculé par le
+serveur avec `contact_screen_plan` ; un nombre différent de celui affiché est
+refusé. Chaque opération prend le verrou d'index puis les métadonnées, journalise
+les fiches avant modification, relit ce qui a été écrit et utilise un reçu
+unique. La suppression retire les liens agenda, campagnes, listes, tâches,
+permanences, institutions et dossiers décès ; elle est refusée si un lien est
+partagé avec un doublon hors sélection ou s'il reste une référence ailleurs.
+Limites : 300 000 fiches supprimées, 50 000 fiches pour les mots-clés, 20 000
+membres pour une liste, 500 corrections d'encodage par requête.
+La mise à jour de fiches depuis un fichier Excel n'est pas encore raccordée.
+
+Test sur données fictives (service MariaDB jetable, la base `bulktest_migration`
+est supprimée puis recréée) : `CONTACT_BULK_TEST_DB_HOST=127.0.0.1
+CONTACT_BULK_TEST_DB_PASSWORD=… php migration/test_contact_bulk.php`. Sans ces
+variables, seules les règles PHP sont testées. La CI exécute les deux.

@@ -5,6 +5,8 @@ on:
       - 'api/**'
       - 'app.js'
       - 'contact-sql-screen.js'
+      - 'bulk-contact-update.js'
+      - 'contact-encoding-repair.js'
       - 'migration/**'
       - '.github/workflows/contact-sql-screen.yml'
 permissions:
@@ -20,7 +22,39 @@ jobs:
         run: |
           node --check app.js
           node --check contact-sql-screen.js
+          node --check bulk-contact-update.js
+          node --check contact-encoding-repair.js
       - name: Contact SQL contract tests
         run: |
           php migration/test_contact_screen_plan.php
           node migration/test_contact_screen_adapter.cjs
+  mariadb:
+    # Fictitious data only, in a throwaway service container.
+    runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MARIADB_ROOT_PASSWORD: ci-only
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: pdo_mysql, intl, mbstring
+          coverage: none
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Bulk operations on MariaDB
+        env:
+          CONTACT_BULK_TEST_DB_HOST: 127.0.0.1
+          CONTACT_BULK_TEST_DB_PORT: '3306'
+          CONTACT_BULK_TEST_DB_USER: root
+          CONTACT_BULK_TEST_DB_PASSWORD: ci-only
+        run: php migration/test_contact_bulk.php

@@ -24,4 +24,21 @@ const rows=JSON.parse(vm.runInContext(`JSON.stringify([sqlScreenRow({ordinal:"3"
 assert.notEqual(rows[0].id,rows[1].id);
 assert.equal(rows[0].sqlHistoricalId,rows[1].sqlHistoricalId);
 assert.equal(rows[1].custom,2);
+Object.assign(ctx,{selectedContactIds:new Set(["sql-row:3","sql-row:9"]),isAllFilteredContactSelectionActive:()=>ctx.allFiltered===true,
+  contactSearchFilters:()=>({q:"",fields:{firstName:"Lure"},ops:{},page:3,perPage:25,keywordIds:[],extraRules:[]}),adminFilters:{activeSavedContactSearchId:""}});
+let scope=JSON.parse(vm.runInContext("JSON.stringify(sqlScreenSelectionScope())",ctx));
+assert.deepEqual(scope,{ordinals:["3","9"],expected:2});
+ctx.selectedContactIds=new Set(["C1"]);
+assert.throws(()=>vm.runInContext("sqlScreenSelectionScope()",ctx),/Sélection SQL invalide/);
+ctx.allFiltered=true;
+assert.throws(()=>vm.runInContext("sqlScreenSelectionScope()",ctx),/en cours de calcul/);
+vm.runInContext("sqlContactScreen.page={total:5,rows:[]};sqlContactScreen.pending=false",ctx);
+scope=JSON.parse(vm.runInContext("JSON.stringify(sqlScreenSelectionScope())",ctx));
+assert.equal(scope.expected,5);
+assert.equal(scope.filters.rules[0].field,"firstName");
+vm.runInContext("sqlContactScreen.exactOrdinal='12'",ctx);
+assert.deepEqual(JSON.parse(vm.runInContext("JSON.stringify(sqlScreenResultsScope())",ctx)),{ordinals:["12"],expected:5});
+vm.runInContext("sqlContactScreen.exactOrdinal=''",ctx);
+assert.deepEqual(JSON.parse(vm.runInContext("JSON.stringify(sqlScreenBulkScope('list','L1'))",ctx)),{filters:{savedListId:"L1",includeDeceased:true}});
+assert.throws(()=>vm.runInContext("sqlScreenBulkScope('list','')",ctx),/Choisissez une liste/);
 console.log("Contact SQL adapter tests OK");
