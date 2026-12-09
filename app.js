@@ -1453,6 +1453,7 @@ async function adminFileApiRequest(action, formData) {
   const response = await fetch(`${API_BASE}/admin.php?action=${encodeURIComponent(action)}`, {
     method: "POST",
     credentials: "include",
+    headers:sqlContactScreen.active?{"X-Contact-Screen-Token":sqlContactScreen.csrf}:{},
     body: formData
   });
   const raw = await response.text();
@@ -1463,6 +1464,7 @@ async function adminFileApiRequest(action, formData) {
     data = { error: raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 500) };
   }
   if (!response.ok || data.ok === false) {
+    if(response.status===401&&currentUserId)expireCurrentSession();
     throw new Error(data.error || `API administration indisponible (${response.status})`);
   }
   return data;
@@ -5108,7 +5110,7 @@ function updateContactDeletionProgressDom() {
 let contactIoTab = "import";
 function renderContactImportExport() {
   const sql=sqlContactScreen.active;
-  const tab = (sql?["create","export"]:["import", "export", "create", "update", "repair"]).includes(contactIoTab) ? contactIoTab : (sql?"create":"import");
+  const tab = (sql?["import","create","export"]:["import", "export", "create", "update", "repair"]).includes(contactIoTab) ? contactIoTab : (sql?"create":"import");
   const count = sql?(sqlContactScreen.page?.people??0):(adminState.localContacts || []).filter(c => c.entityType !== "institution").length;
   const createFields = contactFields().filter(field => field.id !== "id" && field.id !== "deathDateApprox" && field.id !== "emailCampaignStatus");
   return `<div class="contacts-admin contact-io-page">
@@ -5118,14 +5120,14 @@ function renderContactImportExport() {
       <button type="button" class="secondary-action compact" data-admin-section="contacts">← Revenir aux contacts</button>
     </section>
     <nav class="contact-io-tabs" aria-label="Gestion des contacts">
-      <button type="button" ${sql?"disabled":""} data-contact-io-tab="import" class="${tab==="import"?"is-active":""}" aria-current="${tab==="import"?"page":"false"}"><span>01</span> Importer</button>
+      <button type="button" data-contact-io-tab="import" class="${tab==="import"?"is-active":""}" aria-current="${tab==="import"?"page":"false"}"><span>01</span> Importer</button>
       <button type="button" data-contact-io-tab="export" class="${tab==="export"?"is-active":""}" aria-current="${tab==="export"?"page":"false"}"><span>02</span> Exporter</button>
       <button type="button" data-contact-io-tab="create" class="${tab==="create"?"is-active":""}" aria-current="${tab==="create"?"page":"false"}"><span>03</span> Créer un contact</button>
       <button type="button" ${sql?"disabled":""} data-contact-io-tab="update" class="${tab==="update"?"is-active":""}" aria-current="${tab==="update"?"page":"false"}"><span>04</span> Mise à jour de fiches</button>
       ${isAdmin()&&!sql?`<button type="button" data-contact-io-tab="repair" class="${tab==="repair"?"is-active":""}" aria-current="${tab==="repair"?"page":"false"}"><span>05</span> Réparer l’encodage</button>`:""}
     </nav>
     ${tab==="import" ? `<section class="contact-io-workspace" aria-label="Importation">
-      <header class="contact-io-workspace-head"><div><h3>Importer des contacts</h3><p>Ajoutez un fichier CSV ou JSON. Pour les CSV, vérifiez les correspondances avant validation.</p></div><span class="contact-io-stat">${count} contacts actuels</span></header>
+      <header class="contact-io-workspace-head"><div><h3>Importer des contacts</h3><p>Ajoutez un fichier CSV ou JSON. Pour les CSV, vérifiez les correspondances avant validation.</p>${sql?`<p>Recette SQL : maximum 5 000 fiches et 8 Mio par lot. Un ID exact et non ambigu met à jour la fiche ; une ligne sans ID crée une nouvelle fiche. Aucun rapprochement automatique par nom.</p>`:""}</div><span class="contact-io-stat">${count} contacts actuels</span></header>
       ${contactImportStatus ? renderContactImportLoading() : ""}
       ${pendingContactImport ? renderContactImportMapping() : ""}
       <div class="contact-io-import-options">
@@ -7396,6 +7398,7 @@ async function finishContactCsvImport(form) {
   if (!pendingContactImport) return;
   const data = new FormData(form);
   const mapping = pendingContactImport.headers.map((_, index) => String(data.get(`column-${index}`) || ""));
+  if(sqlContactScreen.active&&!confirm("Importer ce lot SQL ? Les ID exacts seront mis à jour ; les lignes sans ID créeront des fiches."))return;
   if (pendingContactImport.file) {
     contactImportStatus = {
       title: "Import des contacts en cours",
@@ -7448,6 +7451,8 @@ function mergeImportedContacts(contacts) {
 
 async function importContactsFile(file, format = "csv") {
   if (!file) return;
+  if(sqlContactScreen.active&&file.size>8388608){showToast("Fichier limité à 8 Mio en recette SQL.");return;}
+  if(sqlContactScreen.active&&format==="json")return sqlScreenImportJson(file);
   if (format === "csv") {
     contactImportStatus = {
       title: "Lecture des colonnes",
