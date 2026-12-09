@@ -124,3 +124,56 @@ function sql_admin_save_compact(PDO $db,array $changes,string $version,array $ac
         throw $e;
     }
 }
+
+
+/** Compact-only collections whose existing screens do not mutate contacts or their references. */
+function sql_screen_independent_keys(): array
+{
+    return ['documents','documentFolders','mailTemplates','mobileAdminMenu','parliamentWork'];
+}
+
+function sql_screen_save_independent(PDO $db,array $changes,string $version,array $actor): string
+{
+    if (!sql_admin_compact_enabled() || $db->inTransaction()
+        || !preg_match('/^[a-zA-Z0-9_]+_migration$/D',(string)$db->query('SELECT DATABASE()')->fetchColumn())) {
+        throw new LogicException('Écriture compacte indisponible.');
+    }
+    if (!$changes || array_diff(array_keys($changes),sql_screen_independent_keys())
+        || !preg_match('/^\d{1,12}\.\d{6}$/D',$version)) {
+        throw new InvalidArgumentException('Collection ou version non autorisée.');
+    }
+    $encode=static fn($v)=>json_encode($v,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+    $bind=[];$clauses=[];
+    foreach ($changes as $key=>$value) {
+        if (!is_array($value)||!array_is_list($value)) throw new InvalidArgumentException('Liste attendue.');
+        $bind[]='$.' . $key;
+        $bind[]=$encode($value);
+        $clauses[]="?, JSON_EXTRACT(?, '$')";
+    }
+    $bind[]=$encode($actor);
+    $db->beginTransaction();
+    try {
+        $current=$db->query('SELECT CAST(UNIX_TIMESTAMP(updated_at) AS CHAR) FROM migration_admin_metadata_v1 WHERE id=1 FOR UPDATE')->fetchColumn();
+        if (!is_string($current)||!hash_equals($current,$version)) throw new SqlAdminMetadataConflict('État modifié par un autre utilisateur. Rechargez la page.');
+        $stmt=$db->prepare("UPDATE migration_admin_metadata_v1 SET state_json=JSON_SET(state_json,"
+            .implode(',',$clauses)
+            .",'$.activityLog',JSON_ARRAY_INSERT(COALESCE(JSON_EXTRACT(state_json,'$.activityLog'),JSON_ARRAY()),'$[0]',JSON_EXTRACT(?,'$'))),"
+            ."updated_at=GREATEST(NOW(6),updated_at+INTERVAL 1 MICROSECOND) WHERE id=1");
+        $stmt->execute($bind);
+        if ($stmt->rowCount()!==1) throw new RuntimeException('Écriture non vérifiée.');
+        $read=$db->prepare('SELECT JSON_EXTRACT(state_json,?) FROM migration_admin_metadata_v1 WHERE id=1');
+        foreach ($changes as $key=>$value) {
+            $read->execute(['$.'.$key]);
+            $saved=json_decode((string)$read->fetchColumn(),true,512,JSON_THROW_ON_ERROR);
+            $read->closeCursor();
+            if ($saved!==$value) throw new RuntimeException('Collection non vérifiée.');
+        }
+        $next=$db->query('SELECT CAST(UNIX_TIMESTAMP(updated_at) AS CHAR) FROM migration_admin_metadata_v1 WHERE id=1')->fetchColumn();
+        if (!is_string($next)||$next===$version) throw new RuntimeException('Version non vérifiée.');
+        $db->commit();
+        return $next;
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        throw $e;
+    }
+}
