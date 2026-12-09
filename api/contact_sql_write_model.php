@@ -31,7 +31,7 @@ function contact_sql_patch_plan(array $patch, int $ordinal, int $expectedRevisio
     $args[] = $expectedRevision;
     return [
         'sql' => 'UPDATE migration_contacts_work_v1 SET payload = JSON_SET(payload, '
-            . implode(', ', $sets) . '), revision = revision + 1 WHERE ordinal = ? AND revision = ?',
+            . implode(', ', $sets) . '), revision = revision + 1 WHERE ordinal = ? AND revision = ? AND retired = 0',
         'args' => $args,
     ];
 }
@@ -49,7 +49,7 @@ function contact_sql_stage_edit(PDO $database, array $patch, int $ordinal, int $
     }
     $database->beginTransaction();
     try {
-        $locked = $database->prepare('SELECT revision, payload FROM migration_contacts_work_v1 WHERE ordinal = ? FOR UPDATE');
+        $locked = $database->prepare('SELECT revision, payload FROM migration_contacts_work_v1 WHERE ordinal = ? AND retired = 0 FOR UPDATE');
         $locked->execute([$ordinal]);
         $before = $locked->fetch(PDO::FETCH_ASSOC);
         $locked->closeCursor();
@@ -66,7 +66,7 @@ function contact_sql_stage_edit(PDO $database, array $patch, int $ordinal, int $
             throw new ContactSqlRevisionConflict('La modification n’a pas été appliquée.');
         }
 
-        $confirmed = $database->prepare('SELECT revision, payload FROM migration_contacts_work_v1 WHERE ordinal = ?');
+        $confirmed = $database->prepare('SELECT revision, payload FROM migration_contacts_work_v1 WHERE ordinal = ? AND retired = 0');
         $confirmed->execute([$ordinal]);
         $after = $confirmed->fetch(PDO::FETCH_ASSOC);
         $confirmed->closeCursor();

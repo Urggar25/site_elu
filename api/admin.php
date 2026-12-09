@@ -1,6 +1,13 @@
 <?php
 declare(strict_types=1);
 
+// Explicit rehearsal bridge only. The handler gates itself on a private
+// configuration flag, an isolated database, an administrator and a session token.
+if (($_GET['action'] ?? '') === 'sql-contact-rehearsal') {
+    require __DIR__ . '/contact_sql_workbench_api.php';
+    exit;
+}
+
 function admin_error_response($error, int $status = 500): void
 {
     if (!headers_sent()) {

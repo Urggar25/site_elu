@@ -6,6 +6,8 @@ const path = require("node:path");
 const vm = require("node:vm");
 const readline = require("node:readline");
 const {once} = require("node:events");
+const {indexedIdentity,loadIdentity} = require("./contact_identity_audit.cjs");
+const {createHash} = require("node:crypto");
 
 function legacyFunctions(source) {
   const names = ["slugify","normalizeName","contactKeywordValues","normalizedContactKeywordIds",
@@ -30,16 +32,22 @@ function contactSearchProjection(raw, legacy) {
   if (keywords.some(id=>id.length>768)) throw Error("Keyword too long: review before index build");
   return {institution:raw.entityType==="institution", deceased:legacy.isContactDeceased(contact),keywords};
 }
-async function project(input, sink, legacy) {
+async function project(input, sink, legacy, allocateId) {
   let n=0;
   const utf8=new TextDecoder("utf-8",{fatal:true});
   for await (const line of readline.createInterface({input,crlfDelay:Infinity})) {
     const sep=line.indexOf("\t"), ordinal=line.slice(0,sep), hex=line.slice(sep+1);
     if (sep<1 || ordinal!==String(++n) || !/^(?:[\da-fA-F]{2})+$/.test(hex)) throw Error("Unexpected snapshot row");
     const bytes=Buffer.from(hex,"hex");
-    const row=contactSearchProjection(JSON.parse(utf8.decode(bytes)),legacy);
+    const contact=JSON.parse(utf8.decode(bytes));
+    const row=contactSearchProjection(contact,legacy);
+    const rawId = typeof contact.id === "string" && contact.id ? contact.id
+      : Number.isSafeInteger(contact.id) ? String(contact.id) : null;
+    const canonicalId=allocateId(contact);
+    row.aliases=[...new Set([rawId,canonicalId].filter(Boolean))].sort();
+    if (row.aliases.some(id=>Buffer.byteLength(id)>768)) throw Error("Oversized alias");
     row.ordinal=ordinal;
-    row.sha256=require("node:crypto").createHash("sha256").update(bytes).digest("hex");
+    row.sha256=createHash("sha256").update(bytes).digest("hex");
     if (!sink.write(JSON.stringify(row)+"\n")) await once(sink,"drain");
   }
   if (!n) throw Error("No records to index");
@@ -49,7 +57,7 @@ if (require.main===module) {
   (async()=>{
     if(process.argv.length!==3) throw Error("Expected one private snapshot file");
     const source=fs.readFileSync(path.join(__dirname,"..","app.js"),"utf8");
-    await project(fs.createReadStream(process.argv[2]),process.stdout,legacyFunctions(source));
+    await project(fs.createReadStream(process.argv[2]),process.stdout,legacyFunctions(source),indexedIdentity(loadIdentity(source)));
   })().catch(()=>{
     console.error("Projection impossible. Ne pas importer le fichier partiel.");
     process.exitCode=1;

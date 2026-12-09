@@ -24,7 +24,7 @@ function contact_sql_search_plan(array $request): array
     $includeDeceased = $request['includeDeceased'] ?? false;
     $mode = $request['keywordMode'] ?? 'OR';
     if (!is_bool($includeDeceased) || !in_array($mode, ['OR','AND'], true)) throw new InvalidArgumentException('Filtre invalide.');
-    $where = ['f.institution=0'];
+    $where = ['f.institution=0','c.retired=0'];
     $args = [];
     if (!$count) {
         $limit = contact_sql_pos($request['limit'] ?? 50,'limit',1,200);

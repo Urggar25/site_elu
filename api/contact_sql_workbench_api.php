@@ -14,6 +14,7 @@ if (!contact_workbench_token_matches($_SESSION['contact_workbench_csrf'] ?? null
 }
 session_write_close();
 require_once __DIR__ . '/contact_sql_write_model.php';
+require_once __DIR__ . '/contact_sql_lifecycle.php';
 
 try {
     $type = strtolower(trim(explode(';', $_SERVER['CONTENT_TYPE'] ?? '')[0]));
@@ -29,6 +30,13 @@ try {
         throw new InvalidArgumentException('Objet JSON requis.');
     }
     $action = $input['action'] ?? 'page';
+    if (in_array($action, ['create','rename','retire'], true)) {
+        if (!defined('SITE_SQL_CONTACT_LIFECYCLE') || SITE_SQL_CONTACT_LIFECYCLE !== true) {
+            json_response(['ok'=>false,'error'=>'Mutations indisponibles sur cette copie.'], 404);
+        }
+        $receipt=contact_lifecycle_apply(db(),$input);
+        json_response(['ok'=>true,'verified'=>true]+$receipt);
+    }
     if ($action === 'save') {
         contact_sql_only_keys($input, ['action','ordinal','revision','patch']);
         $ordinal = contact_sql_pos($input['ordinal'] ?? null, 'ordinal', 1, PHP_INT_MAX);
@@ -64,6 +72,8 @@ try {
     header('Content-Type: application/json; charset=utf-8');
     header('X-Content-Type-Options: nosniff');
     echo $response;
+} catch (ContactSqlProtected $error) {
+    json_response(['ok'=>false,'error'=>$error->getMessage()], 409);
 } catch (ContactSqlRevisionConflict $error) {
     json_response(['ok'=>false,'error'=>'La fiche a été modifiée. Copie tes changements avant de recharger.'], 409);
 } catch (InvalidArgumentException | JsonException $error) {

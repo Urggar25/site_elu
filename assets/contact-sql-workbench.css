@@ -20,3 +20,5 @@ td, th { text-align: left; padding: .45rem .7rem; border-bottom: 1px solid #d5df
 #editor { background: white; padding: 1.15rem; border: 1px solid #d5dfeb; border-radius: .4rem; }
 label:has(textarea) { flex-basis: 100%; }
 [aria-live] { min-height: 1.5rem; }
+
+[hidden] { display: none !important; }

@@ -3,6 +3,7 @@ const assert=require("node:assert/strict");
 const path=require("node:path"), fs=require("node:fs");
 const {Readable, Writable}=require("node:stream");
 const {legacyFunctions,contactSearchProjection,project}=require("../migration/contact_keyword_projection.cjs");
+const {indexedIdentity,loadIdentity}=require("../migration/contact_identity_audit.cjs");
 const source=fs.readFileSync(path.join(__dirname,"../app.js"),"utf8");
 const legacy=legacyFunctions(source);
 const contacts=[
@@ -42,9 +43,9 @@ assert.deepEqual(projected[7].keywords,["education-superieure","sports"],"not su
   const completed=[];
   const sink=new Writable({write(chunk,_encoding,callback){completed.push(JSON.parse(chunk.toString()));callback();}});
   const encoded=contacts.map((c,i)=>String(i+1)+"\t"+Buffer.from(JSON.stringify(c)).toString("hex")+"\n");
-  assert.equal(await project(Readable.from(encoded),sink,legacy),contacts.length);
+  assert.equal(await project(Readable.from(encoded),sink,legacy,indexedIdentity(loadIdentity(source))),contacts.length);
   assert.match(completed[0].sha256,/^[a-f0-9]{64}$/);
   assert.equal(completed[2].deceased,true);
-  await assert.rejects(project(Readable.from([encoded[2]]),sink,legacy),/row/);
+  await assert.rejects(project(Readable.from([encoded[2]]),sink,legacy,indexedIdentity(loadIdentity(source))),/row/);
   console.log("Projection mots-clés : parité avec le filtre historique sur 10 combinaisons.");
 })().catch(err=>{console.error(err);process.exitCode=1;});

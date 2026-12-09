@@ -1,7 +1,10 @@
 -- COPIE DE TEST UNIQUEMENT. Ne rend pas le stockage SQL actif.
 -- DDL volontairement séparé des transactions applicatives : MariaDB fait un commit implicite pour le DDL.
 CREATE TABLE migration_contacts_work_v1 LIKE migration_contacts_v1;
-ALTER TABLE migration_contacts_work_v1 ADD COLUMN revision BIGINT UNSIGNED NOT NULL DEFAULT 1;
+ALTER TABLE migration_contacts_work_v1
+    MODIFY ordinal BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    ADD COLUMN revision BIGINT UNSIGNED NOT NULL DEFAULT 1,
+    ADD COLUMN retired TINYINT(1) NOT NULL DEFAULT 0;
 CREATE TABLE migration_contacts_journal_v1 (
     ordinal BIGINT UNSIGNED NOT NULL,
     before_revision BIGINT UNSIGNED NOT NULL,

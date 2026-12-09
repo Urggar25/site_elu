@@ -27,8 +27,8 @@ header('Referrer-Policy: no-referrer');
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="contact-workbench-token" content="<?= $token ?>">
 <title>Atelier SQL • Site Député</title>
-<link rel="stylesheet" href="../assets/contact-sql-workbench.css?v=2">
-<script src="../assets/contact-sql-workbench.js?v=2" defer></script>
+<link rel="stylesheet" href="../assets/contact-sql-workbench.css?v=3">
+<script src="../assets/contact-sql-workbench.js?v=3" defer></script>
 </head>
 <body>
 <main>
@@ -49,6 +49,18 @@ header('Referrer-Policy: no-referrer');
 <?php endif; ?>
 <button type="submit">Rechercher</button>
 </form>
+<?php if (defined('SITE_SQL_CONTACT_LIFECYCLE') && SITE_SQL_CONTACT_LIFECYCLE === true): ?>
+<section aria-labelledby="create-title">
+<h2 id="create-title">Créer une fiche dans la copie</h2>
+<p id="create-status" role="status" aria-live="polite"></p>
+<form id="create-contact">
+<label>Prénom <input name="firstName" required maxlength="255"></label>
+<label>Nom <input name="lastName" required maxlength="255"></label>
+<label>Commune <input name="city" maxlength="255"></label>
+<button type="submit">Créer une fiche</button>
+</form>
+</section>
+<?php endif; ?>
 <p id="list-status" role="status" aria-live="polite"></p>
 <div class="table-wrap">
 <table>
@@ -71,6 +83,16 @@ header('Referrer-Policy: no-referrer');
 <button id="save" type="submit">Enregistrer dans la copie</button>
 <button id="reload" type="button">Recharger cette fiche</button>
 </form>
+<?php if (defined('SITE_SQL_CONTACT_LIFECYCLE') && SITE_SQL_CONTACT_LIFECYCLE === true): ?>
+<form id="rename-contact" hidden>
+<label>Prénom <input name="firstName" required maxlength="255"></label>
+<label>Nom <input name="lastName" required maxlength="255"></label>
+<label>Commune <input name="city" maxlength="255"></label>
+<button type="submit">Enregistrer l’identité</button>
+</form>
+<button id="retire-contact" type="button">Archiver dans la copie</button>
+<?php endif; ?>
+
 </section>
 </main>
 </body>

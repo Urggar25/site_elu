@@ -15,7 +15,7 @@ clean() {
 }
 trap clean EXIT
 mkdir -p "$work/data" "$work/site/api" "$work/site/assets" "$work/sessions"
-cp "$here/../api/config.php" "$here/../api/"contact_sql_*.php "$work/site/api/"
+cp "$here/../api/"{config,admin}.php "$here/../api/"contact_sql_*.php "$work/site/api/"
 cp "$here/../assets/"contact-sql-workbench.{css,js} "$work/site/assets/"
 "$php" -r 'if (!in_array("mysql", PDO::getAvailableDrivers(), true)) exit(2);'
 read -r dbport webport web2port < <(python3 - <<'PY'
@@ -41,8 +41,10 @@ INSERT INTO admin_state VALUES (1,'{"localContacts":[
 {"id":"SYNTH_DEAD","city":"Lure","keywords":["décès","sport"]},
 {"id":"SYNTH_INST","city":"Lure","entityType":"institution","keywords":["Éducation"]},
 {"id":"SYNTH_EXCLUDED","city":"Lure","keywords":["education","sport","archive"]},
-{"id":"SYNTH_OTHER","city":"Vesoul","keywords":["sport"]}
-]}');
+{"id":"SYNTH_OTHER","city":"Vesoul","keywords":["sport"]},
+{"id":"AMBIGUOUS","firstName":"Nina","city":"Vesoul"},
+{"id":"AMBIGUOUS","firstName":"Agathe","city":"Vesoul"}
+],"deathCases":[{"id":"D1","deceasedId":"NOM_ZOE_00_00_0000"}]}');
 SQL
 cat "$here/contacts_set_based.sql" "$here/contacts_write_rehearsal.sql" "$here/contact_keyword_index.sql" >>"$work/fixture.sql"
 "$base/bin/mariadbd" --no-defaults --bootstrap --basedir="$base" --datadir="$work/data" \
@@ -69,16 +71,21 @@ dbauth=$(python3 -c 'import secrets; print(secrets.token_hex(18))')
 "${client[@]}" <<SQL
 CREATE USER 'rehearsal_cli'@'127.0.0.1' IDENTIFIED BY '$dbauth';
 GRANT SELECT ON synthetic_migration.users TO 'rehearsal_cli'@'127.0.0.1';
-GRANT SELECT, UPDATE ON synthetic_migration.migration_contacts_work_v1 TO 'rehearsal_cli'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE ON synthetic_migration.migration_contacts_work_v1 TO 'rehearsal_cli'@'127.0.0.1';
 GRANT INSERT ON synthetic_migration.migration_contacts_journal_v1 TO 'rehearsal_cli'@'127.0.0.1';
-GRANT SELECT ON synthetic_migration.migration_contact_search_v1 TO 'rehearsal_cli'@'127.0.0.1';
+GRANT SELECT, INSERT ON synthetic_migration.migration_contact_search_v1 TO 'rehearsal_cli'@'127.0.0.1';
 GRANT SELECT ON synthetic_migration.migration_contact_keyword_v1 TO 'rehearsal_cli'@'127.0.0.1';
 GRANT SELECT ON synthetic_migration.migration_contact_index_ready_v1 TO 'rehearsal_cli'@'127.0.0.1';
+GRANT SELECT, INSERT ON synthetic_migration.migration_contact_alias_v1 TO 'rehearsal_cli'@'127.0.0.1';
+GRANT SELECT, INSERT ON synthetic_migration.migration_contact_lifecycle_v1 TO 'rehearsal_cli'@'127.0.0.1';
+GRANT SELECT ON synthetic_migration.migration_contact_index_lock_v1 TO 'rehearsal_cli'@'127.0.0.1';
+GRANT SELECT ON synthetic_migration.admin_state TO 'rehearsal_cli'@'127.0.0.1';
 SQL
 cat >"$work/site/api/db.php" <<PHP
 <?php
 define('SITE_SQL_CONTACT_WORKBENCH', true);
 define('SITE_SQL_CONTACT_FILTERS', true);
+define('SITE_SQL_CONTACT_LIFECYCLE', true);
 define('SITE_SESSION_NAME', 'rehearsal_contacts');
 define('DB_NAME', 'synthetic_migration');
 define('DB_HOST', '127.0.0.1');
@@ -142,10 +149,33 @@ http -b "$admin" -H "X-Contact-Workbench-Token: $token" -H 'Content-Type: applic
   -o "$work/race-b.json" "http://127.0.0.1:$web2port/api/contact_sql_workbench_api.php" >"$work/race-b.status" &
 race2=$!
 wait "$race1"; wait "$race2"
+# Bridge hosted in the existing admin API; no legacy settings are touched.
+compat_post() {
+  local data="$1" out="$2"
+  http -b "$admin" -H "X-Contact-Workbench-Token: $token" -H 'Content-Type: application/json' --data "$data" \
+    -o "$work/$out" "$web/admin.php?action=sql-contact-rehearsal"
+}
+create='{"action":"create","receipt":"00000000000000000000000000000001","firstName":"Anne","lastName":"FICTIF","city":"Lure"}'
+[[ $(compat_post "$create" created.json) == 200 ]]
+[[ $(compat_post "$create" replayed.json) == 200 ]]
+[[ $(compat_post "${create/FICTIF/OTHER}" replay-bad.json) == 409 ]] || exit 9
+[[ $(compat_post '{"action":"by-ordinal","ordinal":"9"}' created-row.json) == 200 ]]
+[[ $(compat_post '{"action":"rename","receipt":"00000000000000000000000000000002","ordinal":"9","revision":"1","firstName":"Anna","lastName":"FICTIF","city":"Vesoul"}' renamed.json) == 200 ]]
+[[ $(compat_post '{"action":"by-ordinal","ordinal":"9"}' renamed-row.json) == 200 ]]
+[[ $(compat_post '{"action":"rename","receipt":"00000000000000000000000000000003","ordinal":"1","revision":"2","firstName":"Anna","lastName":"FICTIF"}' rename-source-refused.json) == 409 ]]
+[[ $(compat_post '{"action":"retire","receipt":"00000000000000000000000000000004","ordinal":"2","revision":"2"}' linked-refused.json) == 409 ]]
+[[ $(compat_post '{"action":"retire","receipt":"00000000000000000000000000000005","ordinal":"7","revision":"1"}' ambiguous-refused.json) == 409 ]]
+[[ $(compat_post '{"action":"retire","receipt":"00000000000000000000000000000006","ordinal":"9","revision":"2"}' retired.json) == 200 ]]
+[[ $(compat_post '{"action":"by-ordinal","ordinal":"9"}' retired-missing.json) == 404 ]]
+[[ $(compat_post '{"action":"search-select","city":"Vesoul","limit":200}' retirement-search.json) == 200 ]]
+
 
 "${client[@]}" --batch --skip-column-names synthetic_migration -e "
 SELECT COUNT(*) FROM migration_contacts_journal_v1;
 SELECT revision FROM migration_contacts_work_v1 WHERE ordinal=2;
+SELECT CONCAT(retired,':',revision) FROM migration_contacts_work_v1 WHERE ordinal=9;
+SELECT COUNT(*) FROM migration_contact_lifecycle_v1;
+SELECT COUNT(*) FROM migration_contacts_v1;
 SELECT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.phone')) FROM migration_contacts_v1 WHERE ordinal=1;
 SELECT JSON_UNQUOTE(JSON_EXTRACT(state_json,'$.localContacts[0].phone')) FROM admin_state WHERE id=1;
 " >"$work/preservation.txt"
@@ -160,7 +190,7 @@ assert read("following")["records"][0]["contact"]["id"]=="SYNTH_B"
 assert read("saved")=={"ok":True,"verified":True,"revision":"2"}
 assert read("reload")["record"]["contact"]["phone"]=="00097"
 assert read("reload")["record"]["contact"]["custom"]["kept"]==[]
-assert read("index-report")=={"indexedContacts":6,"indexedTerms":9}
+assert read("index-report")=={"indexedContacts":8,"indexedTerms":9}
 def ords(name): return [r["ordinal"] for r in read(name)["records"]]
 assert ords("search-page")==ords("search-export")==read("search-select")["ordinals"]==["1","2"]
 assert read("search-count")["total"]==2
@@ -168,6 +198,13 @@ assert read("search-and")["ordinals"]==["1"]
 assert read("search-dead")["ordinals"]==["3"]
 
 assert sorted((w/("race-"+k+".status")).read_text() for k in ("a","b"))==["200","409"]
-assert (w/"preservation.txt").read_text().splitlines()==["2","2","00123","00123"]
-print("HTTP rehearsal OK: default-off, session/role/CSRF, paging, save/two-writer conflict/re-read, raw mirror and source untouched.")
+assert read("created")=={"ok":True,"verified":True,"ordinal":"9","revision":"1","replayed":False}
+assert read("replayed")=={**read("created"),"replayed":True}
+assert read("renamed-row")["record"]["contact"]["id"]==read("created-row")["record"]["contact"]["id"]
+assert read("renamed-row")["record"]["contact"]["firstName"]=="Anna"
+assert "référencée" in read("linked-refused")["error"]
+assert "ambiguë" in read("ambiguous-refused")["error"]
+assert "9" not in read("retirement-search")["ordinals"]
+assert (w/"preservation.txt").read_text().splitlines()==["4","2","1:3","3","8","00123","00123"]
+print("HTTP rehearsal OK: default-off, session/role/CSRF, paging, save/two-writer conflict/re-read, create, idempotency, stable rename, protected soft retirement, raw mirror and source untouched.")
 PY

@@ -35,7 +35,7 @@ eq(contact_sql_read_result(['kind'=>'metadata'], [['payload'=>'{"deathCases":[]}
 eq(contact_sql_read_result(['kind'=>'page','limit'=>10], [])[1], '{"ok":true,"records":[],"nextCursor":null}', 'Empty page');
 
 eq(contact_sql_read_plan(['limit'=>1], true)['sql'],
-    'SELECT ordinal, revision, payload FROM migration_contacts_work_v1 WHERE ordinal > ? ORDER BY ordinal LIMIT ?',
+    'SELECT ordinal, revision, payload FROM migration_contacts_work_v1 WHERE ordinal > ? AND retired = 0 ORDER BY ordinal LIMIT ?',
     'Working copy query');
 eq(contact_sql_read_result(['kind'=>'one'], [['ordinal'=>1,'revision'=>2,'payload'=>$s]])[1],
     '{"ok":true,"record":{"ordinal":"1","revision":"2","contact":' . $s . '}}',

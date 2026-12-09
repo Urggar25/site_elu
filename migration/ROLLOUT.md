@@ -195,3 +195,30 @@ autre module. Le compteur « noKnownObstacle » n'autorise aucune suppression :
 il ne vaut que pour les collections et l'instant de l'audit. Il faudra
 revalider et traiter les références dans la transaction applicative, pas
 pendant la projection. Cet outil ne supprime ni n'écrit de données.
+
+## Création et archivage de fiches en préproduction
+
+Recréer une copie de travail et son index sur un environnement jetable avec
+les scripts de cette version (ils ne migrent pas un ancien atelier sur place).
+Activer `SITE_SQL_CONTACT_LIFECYCLE` **dans la configuration privée de cette
+copie seulement**. L'atelier peut alors créer, renommer les fiches créées sur
+cette copie et archiver une fiche non référencée. Les clients de répétition
+peuvent utiliser le point d'entrée explicite `api/admin.php?action=sql-contact-rehearsal`
+avec le même rôle et jeton que l'atelier. Aucune action historique n'est redirigée.
+
+- Chaque demande a un reçu aléatoire : la répéter à l'identique ne duplique pas
+  l'opération. Réutiliser le reçu avec un contenu différent est refusé.
+- Une création SQL reçoit un identifiant stable de test. La modification du
+  nom d'une fiche historique reste bloquée jusqu'à réconciliation des alias
+  et des liens. Sur une fiche native de la copie, renommer conserve l'ID.
+- Avant d'archiver, la transaction verrouille les métadonnées et vérifie les
+  alias bruts ou recalculés. Elle refuse toute identité ambiguë, absente ou
+  référencée, même si le lien utilise un ancien alias. L'archive est un état
+  de la fiche en copie, pas une suppression du contenu. Elle disparaît des
+  lectures et sélections de la copie ; le miroir source ne bouge pas.
+- Rejouer `rehearse_workbench_http.sh` pour tester le reçu, la révision, le
+  refus de retrait d'une fiche liée ou ambiguë et la non-modification du JSON.
+
+Cette étape ne remplace ni les imports, ni les dossiers métier, ni le site
+administratif normal. Les identifiants de test ne doivent pas être recopiés en
+production.

@@ -10,6 +10,9 @@ function contact_index_simple_batch(PDO $db, string $table, array $rows): void
     } elseif ($table === 'migration_contact_keyword_v1') {
         $columns = '(ordinal,keyword_id)';
         $placeholders = '(?,?)';
+    } elseif ($table === 'migration_contact_alias_v1') {
+        $columns = '(ordinal,alias_id)';
+        $placeholders = '(?,?)';
     } else {
         throw new LogicException('Table inattendue.');
     }
@@ -45,17 +48,19 @@ function contact_index_load(PDO $db, $input): array
             $s = $db->prepare('SELECT ordinal,SHA2(payload,256) FROM migration_contacts_v1 WHERE ordinal BETWEEN ? AND ? ORDER BY ordinal');
             $s->execute([$first,$last]);
             $hashes=$s->fetchAll(PDO::FETCH_KEY_PAIR);
-            $flags = $index = [];
+            $flags = $index = $aliases = [];
             foreach ($batch as $row) {
                 $id = (int) $row['ordinal'];
                 if (!isset($hashes[$id]) || !hash_equals($hashes[$id], $row['sha256'])) throw new RuntimeException('Photographie différente.');
                 $flags[] = [$id,(int) $row['institution'],(int) $row['deceased']];
+                foreach ($row['aliases'] as $alias) $aliases[] = [$id,$alias];
                 foreach ($row['keywords'] as $keyword) {
                     $index[] = [$id,$keyword];
                     ++$terms;
                 }
             }
             contact_index_simple_batch($db,'migration_contact_search_v1',$flags);
+            contact_index_simple_batch($db,'migration_contact_alias_v1',$aliases);
             foreach (array_chunk($index,400) as $termsBatch) contact_index_simple_batch($db,'migration_contact_keyword_v1',$termsBatch);
         };
         while (($line=fgets($input,131074))!==false) {
@@ -65,8 +70,12 @@ function contact_index_load(PDO $db, $input): array
             if (($row['ordinal'] ?? null)!==(string) $count || !is_bool($row['institution'] ?? null)
                 || !is_bool($row['deceased'] ?? null) || !is_string($row['sha256'] ?? null)
                 || !preg_match('/^[0-9a-f]{64}$/D',$row['sha256'])
-                || !is_array($row['keywords'] ?? null) || count($row['keywords'])>500) {
+                || !is_array($row['keywords'] ?? null) || count($row['keywords'])>500
+                || !is_array($row['aliases'] ?? null) || !count($row['aliases']) || count($row['aliases'])>2) {
                 throw new RuntimeException('Projection incompatible.');
+            }
+            foreach ($row['aliases'] as $alias) {
+                if (!is_string($alias) || $alias==='' || strlen($alias)>768) throw new RuntimeException('Alias invalide.');
             }
             foreach ($row['keywords'] as $keyword) {
                 if (!is_string($keyword) || strlen($keyword)>768 || $keyword==='item'

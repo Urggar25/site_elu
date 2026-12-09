@@ -11,6 +11,7 @@ function contact_sql_read_plan(array $request, bool $workingCopy = false): array
     // The destination is a server-side choice, never selected by the request.
     $table = $workingCopy ? 'migration_contacts_work_v1' : 'migration_contacts_v1';
     $columns = $workingCopy ? 'ordinal, revision, payload' : 'ordinal, payload';
+    $active = $workingCopy ? ' AND retired = 0' : '';
     $action = $request['action'] ?? 'page';
     if ($action === 'metadata') {
         contact_sql_only_keys($request, ['action']);
@@ -25,7 +26,7 @@ function contact_sql_read_plan(array $request, bool $workingCopy = false): array
         $id = contact_sql_text($request['id'] ?? null, 'id', 768, false);
         return [
             'kind' => 'one',
-            'sql' => "SELECT $columns FROM $table WHERE contact_id = ? ORDER BY ordinal LIMIT 2",
+            'sql' => "SELECT $columns FROM $table WHERE contact_id = ?$active ORDER BY ordinal LIMIT 2",
             'args' => [$id],
         ];
     }
@@ -34,7 +35,7 @@ function contact_sql_read_plan(array $request, bool $workingCopy = false): array
         $ordinal = contact_sql_pos($request['ordinal'] ?? null, 'ordinal', 1, PHP_INT_MAX);
         return [
             'kind' => 'one',
-            'sql' => "SELECT $columns FROM $table WHERE ordinal = ?",
+            'sql' => "SELECT $columns FROM $table WHERE ordinal = ?$active",
             'args' => [$ordinal],
         ];
     }
@@ -45,6 +46,7 @@ function contact_sql_read_plan(array $request, bool $workingCopy = false): array
     $after = contact_sql_pos($request['after'] ?? 0, 'after', 0, PHP_INT_MAX);
     $limit = contact_sql_pos($request['limit'] ?? 50, 'limit', 1, 200);
     $where = ['ordinal > ?'];
+    if ($workingCopy) $where[] = 'retired = 0';
     $args = [$after];
     if (isset($request['city'])) {
         $where[] = 'city = ?';
