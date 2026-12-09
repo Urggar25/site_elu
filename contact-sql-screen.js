@@ -44,6 +44,7 @@ function sqlScreenRow(row) {
 function sqlScreenPage(filters) {
   const payload=sqlScreenFilterPayload(filters);
   if(sqlContactScreen.exactOrdinal)payload.selectedOrdinals=[sqlContactScreen.exactOrdinal];
+  else if(adminFilters.activeSavedContactSearchId){Object.assign(payload,{q:"",rules:[],keywordIds:[],keywordExcludeIds:[],activityKind:"",includeDeceased:true,savedListId:adminFilters.activeSavedContactSearchId});}
   const key=JSON.stringify(payload);
   if(sqlContactScreen.key!==key){
     const request=++sqlContactScreen.request;
@@ -141,7 +142,7 @@ function sqlScreenKeywordChoices() {
   return [...choices.values()].sort((a,b)=>a.label.localeCompare(b.label,"fr",{sensitivity:"base"}));
 }
 function sqlScreenSectionAllowed(section) {
-  return ["contacts","contact-io","death","documents","mail-templates","mobile-menu","parliament","activity","users","calendar","campaign-events","permanence","team"].includes(section);
+  return ["contacts","contact-io","death","documents","mail-templates","mobile-menu","parliament","activity","users","calendar","campaign-events","permanence","team","saved-contact-searches"].includes(section);
 }
 
 async function sqlScreenExport(format) {
@@ -212,6 +213,7 @@ function sqlScreenRefIds(section=activeAdminSection) {
     for(const item of adminState.permanenceRequests||[])add(item.contactId);
     for(const item of adminState.teamTasks||[])add(item.linkedContactId);
   }
+  if(section==="saved-contact-searches"){const item=(adminState.savedContactSearches||[]).find(row=>row.id===savedListEditorId);for(const field of ["includeIds","excludeIds"])for(const id of item?.[field]||[])add(id);}
   return [...ids];
 }
 function sqlScreenEnsureDeathRefs() {
@@ -232,7 +234,7 @@ function sqlScreenEnsureDeathRefs() {
   .finally(()=>{
     if(!sqlContactScreen.active||generation!==sqlContactScreen.request)return;
     sqlContactScreen.refsPending=false;
-    if(["death","calendar","campaign-events","permanence","team"].includes(activeAdminSection))renderAdmin();
+    if(["death","calendar","campaign-events","permanence","team","saved-contact-searches"].includes(activeAdminSection))renderAdmin();
   });
   return false;
 }
@@ -291,7 +293,7 @@ async function sqlScreenSaveDeath(updates,operation,previousState) {
   }finally{sqlContactScreen.busy=false;adminStateSaveCount=Math.max(0,adminStateSaveCount-1);}
 }
 
-const sqlScreenIndependentKeys=new Set(["documents","documentFolders","mailTemplates","mobileAdminMenu","parliamentWork","calendarEvents","calendarEventCategories","campaignEvents","permanenceRequests","teamTasks","localFolders","teamFolders","permanenceKeywords"]);
+const sqlScreenIndependentKeys=new Set(["documents","documentFolders","mailTemplates","mobileAdminMenu","parliamentWork","calendarEvents","calendarEventCategories","campaignEvents","permanenceRequests","teamTasks","localFolders","teamFolders","permanenceKeywords","savedContactSearches"]);
 async function sqlScreenSaveMetadata(payload,version=adminStateVersion) {
   if(!payload||!payload.changes||payload.state||payload.entityUpdates)throw new Error("Cette sauvegarde n'est pas encore raccordée au SQL.");
   const entries=Object.entries(payload.changes);
@@ -320,4 +322,38 @@ async function sqlScreenBusinessSearch(input,results,excludeIds,kind) {
     for(const contact of matches)sqlContactScreen.refs.set(contact.id,contact);
     results.innerHTML=matches.map(contact=>'<button type="button" class="calendar-contact-result" '+marker+'="'+attr(contact.id)+'"><strong>'+text(contactDisplayName(contact))+'</strong><small>'+text([contact.city,contact.mobile||contact.phone,contact.email].filter(Boolean).join(" · "))+'</small></button>').join("")||"<small>Aucun contact correspondant.</small>";
   }catch(error){if(results.isConnected&&results.dataset.sqlSearchSerial===signature)results.textContent=error.message;}
+}
+
+async function sqlScreenListStats(root){
+  if(!root)return;
+  for(const node of root.querySelectorAll("[data-saved-contact-stats]")){
+    if(!node.isConnected)return;
+    try{
+      const data=await sqlScreenRequest({action:"page",filters:{savedListId:node.dataset.savedContactStats,includeDeceased:true,perPage:1}});
+      if(node.isConnected)node.textContent=data.total+" contact(s)";
+    }catch(error){if(node.isConnected)node.textContent=error.message;}
+  }
+}
+async function sqlScreenListPreview(form,result){
+  const node=form.querySelector("[data-list-preview]");
+  if(!node||result.error)return;
+  const signature=JSON.stringify(result.item);
+  node.dataset.sqlPreview=signature;
+  node.textContent="Calcul SQL…";
+  try{
+    const data=await sqlScreenRequest({action:"list-preview",item:result.item});
+    if(node.isConnected&&node.dataset.sqlPreview===signature)node.textContent=data.total+" contact(s) · "+(data.rows||[]).map(row=>contactDisplayName(sqlScreenRow(row))).join(" · ");
+  }catch(error){if(node.isConnected&&node.dataset.sqlPreview===signature)node.textContent=error.message;}
+}
+async function sqlScreenListSuggestions(input,root,current,kind){
+  const query=input.value.trim();
+  root.dataset.sqlQuery=query;
+  if(query.length<2){root.textContent="";return;}
+  try{
+    const data=await sqlScreenRequest({action:"page",filters:{q:normalizeName(query),linkOnly:true,includeDeceased:true,perPage:100}});
+    if(!root.isConnected||root.dataset.sqlQuery!==query||input.value.trim()!==query)return;
+    const matches=(data.rows||[]).filter(row=>row.linkId&&!current.has(row.linkId)).slice(0,12).map(sqlScreenRefRow);
+    for(const c of matches)sqlContactScreen.refs.set(c.id,c);
+    root.innerHTML=matches.map(c=>'<button type="button" data-list-add-member="'+attr(c.id)+'" data-list-kind="'+attr(kind)+'">'+text(contactDisplayName(c))+' <small>'+text(c.city||"")+'</small></button>').join("")||"<small>Aucun contact trouvé.</small>";
+  }catch(error){if(root.isConnected&&root.dataset.sqlQuery===query)root.textContent=error.message;}
 }
