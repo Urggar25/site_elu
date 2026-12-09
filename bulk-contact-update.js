@@ -384,7 +384,7 @@ function bulkSelectedTags(root,name) {
 function bulkEscape(value) {return text(value);}
 function bulkOptions(values,selected) {return values.map(item=>'<option value="'+attr(item[0])+'"'+(item[0]===selected?" selected":"")+'>'+bulkEscape(item[1])+'</option>').join("");}
 function bulkScopeSelector() {
-  const selectedCount=isAllFilteredContactSelectionActive(contactSearchFilters())?filteredContacts().length:selectedContactIds.size;
+  const selectedCount=sqlContactScreen.active?sqlScreenSelectionCount():isAllFilteredContactSelectionActive(contactSearchFilters())?filteredContacts().length:selectedContactIds.size;
   const lists=normalizeSavedContactSearches(adminState.savedContactSearches);
   const scopes=[["all","Tous les contacts"],["selected","Contacts sélectionnés ("+selectedCount+")"],["results","Résultats de la recherche actuelle"],["list","Une liste sauvegardée"]];
   return '<div class="bulk-contact-scope"><label>Périmètre des fiches <select data-bulk-scope>'+bulkOptions(scopes,bulkContactUpdate.scope)+'</select></label>'+
@@ -416,7 +416,7 @@ function bulkTagPanel() {
   return '<section class="bulk-contact-card"><h4>Ajouter et retirer des mots-clés</h4><p>Sélectionnez un ou plusieurs mots-clés existants ; seules les fiches du périmètre choisi seront concernées. Le mot-clé « décès » reste exclusif.</p>'+
     '<label>Créer et ajouter un ou plusieurs nouveaux mots-clés (séparés par une virgule)<input data-bulk-tag-new type="text" maxlength="500" value="'+attr(state.tagNew||'')+'" placeholder="Ex. bénévole, association locale" /></label><div class="bulk-contact-tag-grids"><fieldset><legend>À ajouter</legend>'+choices.map(w=>'<label><input type="checkbox" name="bulkAdd" value="'+attr(w.label)+'" '+((state.tagAdd||[]).includes(w.label)?"checked":"")+'> '+bulkEscape(w.label)+'</label>').join("")+'</fieldset><fieldset><legend>À retirer</legend>'+choices.map(w=>'<label><input type="checkbox" name="bulkRemove" value="'+attr(w.label)+'" '+((state.tagRemove||[]).includes(w.label)?"checked":"")+'> '+bulkEscape(w.label)+'</label>').join("")+'</fieldset></div>'+
     '<button type="button" class="primary-action" data-bulk-tag-preview>Prévisualiser les changements</button></section>'+
-    (state.preview&&state.mode==="tags"?bulkPreviewHtml(state.preview):"");
+    (state.preview&&state.mode==="tags"?(state.preview.sql?sqlScreenKeywordPreviewHtml(state.preview):bulkPreviewHtml(state.preview)):"");
 }
 
 function bulkAmbiguityReview(preview) {
@@ -455,7 +455,7 @@ function renderBulkContactUpdates() {
     '<div class="bulk-contact-modes"><button type="button" data-bulk-mode="excel" class="'+(s.mode==="excel"?"is-active":"")+'">À partir d’un Excel</button><button type="button" data-bulk-mode="tags" class="'+(s.mode==="tags"?"is-active":"")+'">Mots-clés en masse</button></div>'+
     bulkScopeSelector()+(s.error?'<p class="bulk-contact-error" role="alert">'+bulkEscape(s.error)+'</p>':"")+
     (s.lastResult?'<p class="bulk-contact-success" role="status">'+bulkEscape(s.lastResult)+'</p>':"")+
-    (s.mode==="excel"?bulkExcelPanel():bulkTagPanel())+'</section>';
+    (s.mode==="excel"?(sqlContactScreen.active?'<section class="bulk-contact-card"><h4>Mise à jour depuis un fichier</h4><p>Le rapprochement d’un fichier Excel avec les fiches SQL n’est pas encore disponible sur ce stockage. Utilisez « Mots-clés en masse » ou l’import par identifiant.</p></section>':bulkExcelPanel()):bulkTagPanel())+'</section>';
 }
 async function bulkCommit() {
   const s=bulkContactUpdate,preview=s.preview;
@@ -537,7 +537,7 @@ if(typeof document!=="undefined"){
   });
   document.addEventListener("click",async event=>{
     const t=event.target,s=bulkContactUpdate;
-    if(t.closest("[data-bulk-mode]")){s.mode=t.closest("[data-bulk-mode]").dataset.bulkMode;s.scope=s.mode==="tags"?(selectedContactIds.size?"selected":"results"):"all";s.preview=null;s.error="";renderAdmin();return;}
+    if(t.closest("[data-bulk-mode]")){s.mode=t.closest("[data-bulk-mode]").dataset.bulkMode;s.scope=s.mode==="tags"?((sqlContactScreen.active?sqlScreenSelectionCount():selectedContactIds.size)?"selected":"results"):"all";s.preview=null;s.error="";renderAdmin();return;}
     if(t.closest("[data-bulk-ambiguity-page]")){
       const delta=Number(t.closest("[data-bulk-ambiguity-page]").dataset.bulkAmbiguityPage)||0;
       const count=s.preview?.ambiguous?.length||0;
@@ -583,6 +583,13 @@ if(typeof document!=="undefined"){
       s.tagNew=String(root.querySelector("[data-bulk-tag-new]")?.value||"");
       if(!add.length&&!remove.length){s.error="Choisissez des mots-clés à ajouter ou à retirer.";renderAdmin();return;}
       if(add.some(v=>remove.some(w=>bulkNormalize(v)===bulkNormalize(w)))){s.error="Un mot-clé ne peut pas être ajouté et retiré simultanément.";renderAdmin();return;}
+      if(sqlContactScreen.active){
+        s.tagAdd=add;s.tagRemove=remove;s.previewLoading=true;renderAdmin();
+        try{s.preview=await sqlScreenKeywordPreview(s.scope,s.listId,add,remove);}
+        catch(error){s.error=error.message||"Prévisualisation SQL impossible.";}
+        finally{s.previewLoading=false;renderAdmin();}
+        return;
+      }
       const contacts=bulkScopeContacts(s.scope,s.listId);
       if(!contacts.length){s.error="Le périmètre choisi ne contient aucun contact.";renderAdmin();return;}
       s.preview=bulkApplyTags(contacts,add,remove);
@@ -591,6 +598,16 @@ if(typeof document!=="undefined"){
       renderAdmin();
       const pane=document.querySelector(".bulk-contact-workspace");
       pane?.querySelectorAll('input[name="bulkAdd"],input[name="bulkRemove"]').forEach(input=>input.checked=(input.name==="bulkAdd"?add:remove).includes(input.value));
+      return;
+    }
+    if(t.closest("[data-bulk-commit]")&&s.preview?.sql){
+      if(s.busy)return;
+      const preview=s.preview;s.busy=true;renderAdmin();
+      try{
+        const data=await sqlScreenKeywordCommit(preview);
+        if(data){s.preview=null;s.error="";s.lastResult=data.replayed?"Modification déjà enregistrée.":data.changed+" fiche(s) mise(s) à jour et vérifiée(s) en SQL.";showToast(s.lastResult);}
+      }catch(error){s.preview=null;s.lastResult="";s.error=(error.message||"Enregistrement impossible.")+" — relancez la prévisualisation avant de recommencer.";await loadAdminStateFromApi();}
+      finally{s.busy=false;renderAdmin();}
       return;
     }
     if(t.closest("[data-bulk-commit]")){await bulkCommit();}

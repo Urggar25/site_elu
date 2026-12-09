@@ -159,11 +159,67 @@ function repairRelevantIssues(){
     return !q||[issue.name,issue.field,issue.value,issue.suggestion,issue.type].some(v=>String(v||"").toLocaleLowerCase("fr").includes(q));
   });
 }
+/* Stockage SQL : analyse paginée côté serveur, le navigateur ne charge jamais toute la base. */
+async function repairScanSql(){
+  const state=encodingRepairState,fields=repairSafeFields(),cache=new Map();
+  let after="0",first=true;
+  do{
+    const data=await sqlScreenRequest({action:"repair-scan",fields,after});
+    if(first){state.scanTotal=Number(data.total)||0;first=false;}
+    state.scanned+=Number(data.scanned)||0;
+    for(const row of data.issues||[]){
+      const id="sql-row:"+row.ordinal,value=String(row.value);
+      const cacheKey=repairGroupKey(row.field,value);
+      let cached=cache.get(cacheKey);
+      if(!cached){const fixed=repairMojibake(value);cached={suggestion:fixed,confidence:fixed?"automatic":"unresolved"};cache.set(cacheKey,cached);}
+      state.issues.push({key:repairIssueKey(id,row.field),id,ordinal:String(row.ordinal),historicalId:row.historicalId??null,field:row.field,
+        name:contactDisplayName(row.contact||{}),value,suggestion:cached.suggestion,confidence:cached.confidence,
+        type:value.includes("�")?"Caractère de remplacement":"Mauvais décodage UTF-8"});
+    }
+    const label=document.querySelector("[data-repair-progress]");
+    if(label)label.textContent="Analyse : "+state.scanned.toLocaleString("fr-FR")+" / "+state.scanTotal.toLocaleString("fr-FR");
+    after=data.next;
+  }while(after);
+  // Suggestions for U+FFFD: candidate values of the same length come from the server, matching rules stay here.
+  const pending=[...new Map(state.issues.filter(i=>!i.suggestion&&i.value.includes("�")&&i.value.length<=150).map(i=>[repairGroupKey(i.field,i.value),{field:i.field,value:i.value}])).values()];
+  const dictionary=new Map();
+  for(let i=0;i<pending.length;i+=100){
+    const data=await sqlScreenRequest({action:"repair-candidates",items:pending.slice(i,i+100)});
+    for(const [field,values] of Object.entries(data.candidates||{})){
+      if(!dictionary.has(field))dictionary.set(field,new Map());
+      const byLength=dictionary.get(field);
+      for(const value of values){
+        if(typeof value!=="string"||value.length>150||repairMojibakePattern.test(value))continue;
+        if(!byLength.has(value.length))byLength.set(value.length,new Set());
+        byLength.get(value.length).add(value);
+      }
+    }
+    const label=document.querySelector("[data-repair-progress]");
+    if(label)label.textContent="Recherche de suggestions : "+Math.min(i+100,pending.length)+" / "+pending.length;
+  }
+  for(const issue of state.issues){
+    if(issue.suggestion||!issue.value.includes("�"))continue;
+    const suggestion=repairSuggestion(issue.value,dictionary.get(issue.field));
+    if(suggestion){issue.suggestion=suggestion;issue.confidence="review";}
+  }
+  for(const issue of state.issues)if(issue.suggestion)state.selections.add(issue.key);
+}
 async function repairScanContacts(){
   const state=encodingRepairState;
   if(state.scanning||state.busy)return;
   state.scanning=true;state.error="";state.message="";state.backupDone=false;state.backupSignature="";
   state.issues=[];state.selections.clear();state.overrides.clear();state.groupSelections.clear();state.groupOverrides.clear();state.groups=[];state.page=0;
+  if(sqlContactScreen.active){
+    state.scanTotal=0;state.scanned=0;renderAdmin();
+    try{
+      await repairScanSql();
+      state.groups=repairBuildGroups(state.issues);
+      for(const group of state.groups)if(group.suggestion)state.groupSelections.add(group.key);
+      state.message=state.issues.length+" champ(s) suspects répartis en "+state.groups.length+" groupes sur "+state.scanned.toLocaleString("fr-FR")+" fiches SQL analysées. Les corrections automatiques et les suggestions « À vérifier » sont présélectionnées.";
+    }catch(error){state.error=error.message||"Analyse SQL impossible.";state.issues=[];state.groups=[];}
+    finally{state.scanning=false;renderAdmin();}
+    return;
+  }
   const contacts=adminState.localContacts.filter(c=>c.entityType!=="institution");
   const fields=repairSafeFields(),dictionary=repairFieldValues(contacts,fields),suggestionCache=new Map();
   state.scanTotal=contacts.length;state.scanned=0;
@@ -239,8 +295,10 @@ function renderEncodingRepair(){
     '<div class="repair-table-wrap"><table><thead><tr><th>Corriger</th><th>'+(s.view==="groups"?"Occurrences · champ":"Contact · champ")+'</th><th>Valeur actuelle</th><th>Proposition modifiable</th><th>Fiabilité</th></tr></thead><tbody>'+rows+'</tbody></table></div>'+
     '<div class="repair-pages"><button type="button" data-repair-page="-1" '+(!s.page?"disabled":"")+'>Précédent</button><span>Page '+(s.page+1)+' / '+(maxPage+1)+'</span><button type="button" data-repair-page="1" '+(s.page>=maxPage?"disabled":"")+'>Suivant</button></div>'+
     '</section><section class="bulk-contact-card"><h4>3. Sauvegarder avant toute modification</h4>'+
+    (sqlContactScreen.active?'<p>Exportez la valeur actuelle de chaque champ concerné AVANT la correction. Le journal SQL conserve en plus chaque fiche dans son état précédent. Le fichier contient des données personnelles : conservez-le dans un emplacement sécurisé.</p>'+
+    '<button class="secondary-action" type="button" data-repair-backup>Exporter les valeurs actuelles (JSON)</button>':
     '<p>Exportez une copie JSON complète des contacts AVANT de lancer la correction. Le fichier contient des données personnelles : conservez-le dans un emplacement sécurisé.</p>'+
-    '<button class="secondary-action" type="button" data-repair-backup>Exporter la sauvegarde JSON</button>'+
+    '<button class="secondary-action" type="button" data-repair-backup>Exporter la sauvegarde JSON</button>')+
     '<p><strong>'+selected+' champs sélectionnés</strong> · '+valid+' propositions applicables'+(stale?' · Sélection modifiée depuis la sauvegarde':"")+'</p>'+
     '<button type="button" class="primary-action" data-repair-apply '+(s.busy||s.scanning||!s.backupDone||stale||!valid?"disabled":"")+'>'+(s.busy?"Enregistrement…":"Appliquer les "+valid+" corrections vérifiées")+'</button>'+
     '<small>Chaque lot est enregistré sur le serveur uniquement si la valeur d’origine correspond toujours. Les opérations sont journalisées. Une erreur stoppe les lots suivants.</small></section>':"")+
@@ -263,7 +321,9 @@ function repairChanges(){
 function repairExportBackup(){
   const state=encodingRepairState;
   const filename="sauvegarde-contacts-avant-reparation-"+new Date().toISOString().slice(0,19).replace(/:/g,"-")+".json";
-  const data={generatedAt:new Date().toISOString(),contactCount:adminState.localContacts.length,localContacts:adminState.localContacts};
+  const data=sqlContactScreen.active
+    ?{generatedAt:new Date().toISOString(),storage:"sql",fields:state.issues.map(i=>({ordinal:i.ordinal,historicalId:i.historicalId,field:i.field,value:i.value}))}
+    :{generatedAt:new Date().toISOString(),contactCount:adminState.localContacts.length,localContacts:adminState.localContacts};
   downloadFile(filename,JSON.stringify(data),"application/json;charset=utf-8");
   state.backupDone=true;state.backupSignature=repairSelectionSignature();renderAdmin();
 }
@@ -279,7 +339,23 @@ async function repairApplyChanges(){
   state.busy=true;state.error="";renderAdmin();
   let done=0;
   try{
-    if(grouped){
+    if(sqlContactScreen.active){
+      const byKey=new Map(state.issues.map(i=>[i.key,i]));
+      const flat=grouped
+        ?changes.flatMap(g=>state.groups.find(group=>group.key===repairGroupKey(g.field,g.from))?.issues.map(i=>({ordinal:i.ordinal,field:i.field,from:i.value,to:g.to}))||[])
+        :changes.map(c=>({ordinal:byKey.get(repairIssueKey(c.id,c.field))?.ordinal,field:c.field,from:c.from,to:c.to}));
+      if(flat.length!==count||flat.some(c=>!c.ordinal))throw new Error("Sélection incohérente : relancez le diagnostic.");
+      for(let i=0;i<flat.length;i+=500){
+        const batch=flat.slice(i,i+500);
+        const result=await sqlScreenBulk({action:"repair-apply",changes:batch});
+        if(result.repaired!==batch.length)throw new Error("Le serveur n’a pas confirmé toutes les corrections du lot.");
+        done+=batch.length;
+        state.message=done+" / "+count+" corrections enregistrées.";
+        const progress=document.querySelector("[data-repair-progress]");if(progress)progress.textContent=state.message;
+      }
+      state.groupSelections.clear();state.selections.clear();state.groups=[];
+      await sqlScreenAfterBulk();
+    }else if(grouped){
       for(let i=0;i<changes.length;i+=15){
         const batch=changes.slice(i,i+15);
         const result=await adminApiRequest("POST",{operation:"reparation-encodage",target:"contacts",repairContactGroups:batch});

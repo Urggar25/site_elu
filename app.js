@@ -2,7 +2,7 @@ const STORAGE_KEY = "emeric-salmon-site-v3";
 const SESSION_KEY = "emeric-salmon-current-user";
 const ADMIN_STORAGE_KEY = "emeric-salmon-admin-v2";
 const LEGACY_STORAGE_KEYS = ["emeric-sallmon-site-v3", "emeric-salmon-site-v2", "emeric-salmon-admin-v1"];
-const ASSET_VERSION = "20261209-sql-screen-v4";
+const ASSET_VERSION = "20261209-sql-bulk-v1";
 const API_BASE = "api";
 const EVENT_PHOTO_FOLDER_ID = "photos-evenements";
 const IS_LOCAL_MODE = ["localhost", "127.0.0.1", ""].includes(window.location.hostname) || window.location.protocol === "file:";
@@ -5065,7 +5065,7 @@ function renderContacts() {
     <section class="contact-search-panel">
       <header class="contact-search-head">
         <div><h2>Contacts</h2><p>${total} résultat(s) sur ${people} personne(s)</p></div>
-        <div class="contact-search-head-actions"><button class="secondary-action compact contact-create-shortcut" type="button" data-contact-create-shortcut aria-label="Créer un nouveau contact">+ Nouveau contact</button><button class="secondary-action compact" type="button" data-admin-section="contact-io">Import / export</button>${sql?"":`<button class="secondary-action compact" type="button" data-bulk-shortcut>Mise à jour de fiches</button>`}</div>
+        <div class="contact-search-head-actions"><button class="secondary-action compact contact-create-shortcut" type="button" data-contact-create-shortcut aria-label="Créer un nouveau contact">+ Nouveau contact</button><button class="secondary-action compact" type="button" data-admin-section="contact-io">Import / export</button><button class="secondary-action compact" type="button" data-bulk-shortcut>Mise à jour de fiches</button></div>
       </header>
       <form class="contact-search-primary-actions" data-admin-filter="contacts">
         <div class="contact-universal-search"><label for="contact-query-input">Recherche dans tous les champs</label><div class="contact-universal-input"><input id="contact-query-input" name="q" type="search" autocomplete="off" value="${attr(filters.q||"")}" placeholder="Nom, prénom, organisation, téléphone, mot-clé…"/><button class="primary-action" type="submit">Rechercher</button></div></div>
@@ -5095,8 +5095,8 @@ function renderContacts() {
           <button class="secondary-action compact" type="button" data-contact-select-page>Sélectionner cette page</button>
           <button class="secondary-action compact" type="button" data-contact-select-filtered>Sélectionner les ${total} résultats</button>
           <button class="secondary-action compact" type="button" data-contact-clear-selection>Vider</button>
-          ${sql?"":`<button class="secondary-action compact" type="button" data-contact-list-from-selection ${selectedCount?"":"disabled"}>Créer une liste avec la sélection</button>`}
-          ${isAdmin()&&!sql ? `<button class="secondary-action compact danger" type="button" data-delete-selected-contacts ${selectedCount ? "" : "disabled"}>Supprimer la sélection</button>` : ""}
+          <button class="secondary-action compact" type="button" data-contact-list-from-selection ${selectedCount?"":"disabled"}>Créer une liste avec la sélection</button>
+          ${isAdmin() ? `<button class="secondary-action compact danger" type="button" data-delete-selected-contacts ${selectedCount ? "" : "disabled"}>Supprimer la sélection</button>` : ""}
           <small>${selectedInResults} selectionne(s) ${sql&&!allFilteredSelected?"sur cette page":"dans les resultats filtres"}</small>
         </div>
         ${pageContacts.map((contact) => `<article class="contact-result-row ${selected?.id === contact.id ? "is-active" : ""}">
@@ -5129,7 +5129,7 @@ function updateContactDeletionProgressDom() {
 let contactIoTab = "import";
 function renderContactImportExport() {
   const sql=sqlContactScreen.active;
-  const tab = (sql?["import","create","export"]:["import", "export", "create", "update", "repair"]).includes(contactIoTab) ? contactIoTab : (sql?"create":"import");
+  const tab = ["import", "export", "create", "update", "repair"].includes(contactIoTab) ? contactIoTab : (sql?"create":"import");
   const count = sql?(sqlContactScreen.page?.people??0):(adminState.localContacts || []).filter(c => c.entityType !== "institution").length;
   const createFields = contactFields().filter(field => field.id !== "id" && field.id !== "deathDateApprox" && field.id !== "emailCampaignStatus");
   return `<div class="contacts-admin contact-io-page">
@@ -5142,8 +5142,8 @@ function renderContactImportExport() {
       <button type="button" data-contact-io-tab="import" class="${tab==="import"?"is-active":""}" aria-current="${tab==="import"?"page":"false"}"><span>01</span> Importer</button>
       <button type="button" data-contact-io-tab="export" class="${tab==="export"?"is-active":""}" aria-current="${tab==="export"?"page":"false"}"><span>02</span> Exporter</button>
       <button type="button" data-contact-io-tab="create" class="${tab==="create"?"is-active":""}" aria-current="${tab==="create"?"page":"false"}"><span>03</span> Créer un contact</button>
-      <button type="button" ${sql?"disabled":""} data-contact-io-tab="update" class="${tab==="update"?"is-active":""}" aria-current="${tab==="update"?"page":"false"}"><span>04</span> Mise à jour de fiches</button>
-      ${isAdmin()&&!sql?`<button type="button" data-contact-io-tab="repair" class="${tab==="repair"?"is-active":""}" aria-current="${tab==="repair"?"page":"false"}"><span>05</span> Réparer l’encodage</button>`:""}
+      <button type="button" data-contact-io-tab="update" class="${tab==="update"?"is-active":""}" aria-current="${tab==="update"?"page":"false"}"><span>04</span> Mise à jour de fiches</button>
+      ${isAdmin()?`<button type="button" data-contact-io-tab="repair" class="${tab==="repair"?"is-active":""}" aria-current="${tab==="repair"?"page":"false"}"><span>05</span> Réparer l’encodage</button>`:""}
     </nav>
     ${tab==="import" ? `<section class="contact-io-workspace" aria-label="Importation">
       <header class="contact-io-workspace-head"><div><h3>Importer des contacts</h3><p>Ajoutez un fichier CSV ou JSON. Pour les CSV, vérifiez les correspondances avant validation.</p>${sql?`<p>Recette SQL : maximum 5 000 fiches et 8 Mio par lot. Un ID exact et non ambigu met à jour la fiche ; une ligne sans ID crée une nouvelle fiche. Aucun rapprochement automatique par nom.</p>`:""}</div><span class="contact-io-stat">${count} contacts actuels</span></header>
@@ -9880,6 +9880,7 @@ document.addEventListener("click", async (event) => {
     if(remove){remove.closest("[data-list-member]")?.remove();refreshSavedListBuilder(formBuilder);return;}
     if(event.target.closest("[data-list-refresh-preview]")){refreshSavedListBuilder(formBuilder);return;}
   }
+  if(event.target.closest("[data-contact-list-from-selection]")&&sqlContactScreen.active){await sqlScreenListFromSelection();return;}
   if(event.target.closest("[data-contact-list-from-selection]")){
     const filters=contactSearchFilters();
     const contacts=isAllFilteredContactSelectionActive(filters)?filteredContacts():adminState.localContacts.filter(c=>selectedContactIds.has(c.id)&&c.entityType!=="institution");
@@ -9977,6 +9978,7 @@ document.addEventListener("click", async (event) => {
   }
 
   const deleteSelectedContacts = event.target.closest("[data-delete-selected-contacts]");
+  if (deleteSelectedContacts && isAdmin() && sqlContactScreen.active) { await sqlScreenRetireSelection(); return; }
   if (deleteSelectedContacts && isAdmin() && !contactDeletionBusy) {
     const selectedCount = isAllFilteredContactSelectionActive(contactSearchFilters()) ? filteredContacts().length : selectedContactIds.size;
     if(selectedCount){

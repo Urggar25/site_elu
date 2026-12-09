@@ -41,10 +41,14 @@ function sqlScreenRow(row) {
   synchronizeDeathKeyword(contact);
   return {...contact,id:"sql-row:"+row.ordinal,sqlHistoricalId:row.historicalId,sqlOrdinal:String(row.ordinal),sqlRevision:String(row.revision)};
 }
-function sqlScreenPage(filters) {
+function sqlScreenCurrentPayload(filters=contactSearchFilters()) {
   const payload=sqlScreenFilterPayload(filters);
   if(sqlContactScreen.exactOrdinal)payload.selectedOrdinals=[sqlContactScreen.exactOrdinal];
   else if(adminFilters.activeSavedContactSearchId){Object.assign(payload,{q:"",rules:[],keywordIds:[],keywordExcludeIds:[],activityKind:"",includeDeceased:true,savedListId:adminFilters.activeSavedContactSearchId});}
+  return payload;
+}
+function sqlScreenPage(filters) {
+  const payload=sqlScreenCurrentPayload(filters);
   const key=JSON.stringify(payload);
   if(sqlContactScreen.key!==key){
     const request=++sqlContactScreen.request;
@@ -356,4 +360,112 @@ async function sqlScreenListSuggestions(input,root,current,kind){
     for(const c of matches)sqlContactScreen.refs.set(c.id,c);
     root.innerHTML=matches.map(c=>'<button type="button" data-list-add-member="'+attr(c.id)+'" data-list-kind="'+attr(kind)+'">'+text(contactDisplayName(c))+' <small>'+text(c.city||"")+'</small></button>').join("")||"<small>Aucun contact trouvé.</small>";
   }catch(error){if(root.isConnected&&root.dataset.sqlQuery===query)root.textContent=error.message;}
+}
+
+/* Opérations de masse : le serveur recalcule le périmètre avec le même prédicat que la liste affichée. */
+function sqlScreenOrdinals(ids) {
+  return [...ids].map(id=>{
+    if(!/^sql-row:\d+$/.test(id))throw new Error("Sélection SQL invalide : actualisez la recherche.");
+    return id.slice(8);
+  });
+}
+function sqlScreenResultsScope() {
+  const page=sqlContactScreen.page;
+  if(!page||sqlContactScreen.pending)throw new Error("Résultats en cours de calcul : patientez puis recommencez.");
+  const payload=sqlScreenCurrentPayload();
+  if(payload.selectedOrdinals)return {ordinals:payload.selectedOrdinals.map(String),expected:page.total};
+  return {filters:payload,expected:page.total};
+}
+function sqlScreenSelectionScope() {
+  if(isAllFilteredContactSelectionActive(contactSearchFilters()))return sqlScreenResultsScope();
+  const ordinals=sqlScreenOrdinals(selectedContactIds);
+  if(!ordinals.length)throw new Error("Sélectionnez des contacts.");
+  if(ordinals.length>10000)throw new Error("Sélection manuelle limitée à 10 000 fiches : utilisez « Sélectionner les résultats ».");
+  return {ordinals,expected:ordinals.length};
+}
+function sqlScreenSelectionCount() {
+  return isAllFilteredContactSelectionActive(contactSearchFilters())?(sqlContactScreen.page?.total||0):selectedContactIds.size;
+}
+function sqlScreenBulkScope(scope,listId) {
+  if(scope==="selected")return sqlScreenSelectionScope();
+  if(scope==="results")return sqlScreenResultsScope();
+  if(scope==="list"){
+    if(!listId)throw new Error("Choisissez une liste.");
+    return {filters:{savedListId:listId,includeDeceased:true}};
+  }
+  return {filters:{includeDeceased:true}};
+}
+/** One request, one receipt; an uncertain result is never replayed automatically. */
+async function sqlScreenBulk(input,withReceipt=true) {
+  if(sqlContactScreen.busy)throw new Error("Une opération est déjà en cours.");
+  sqlContactScreen.busy=true;adminStateSaveCount++;
+  try{
+    const data=await sqlScreenRequest(withReceipt?{...input,receipt:sqlScreenReceipt()}:input);
+    if(data.verified!==true)throw new Error("Opération non confirmée par le serveur.");
+    return data;
+  }finally{sqlContactScreen.busy=false;adminStateSaveCount=Math.max(0,adminStateSaveCount-1);}
+}
+async function sqlScreenAfterBulk() {
+  sqlContactScreen.key="";
+  await loadAdminStateFromApi();
+  stateSyncChannel?.postMessage({type:"admin",version:adminStateVersion});
+}
+async function sqlScreenRetireSelection() {
+  if(!isAdmin())return;
+  let scope;
+  try{scope=sqlScreenSelectionScope();}catch(error){showToast(error.message);return;}
+  const count=scope.expected;
+  if(!confirm("Supprimer définitivement "+count+" contact(s) ?\nLeurs liens dans l’agenda, les campagnes, les listes, les tâches, les permanences, les institutions et les dossiers décès seront retirés."))return;
+  if(count>=100){
+    const typed=prompt("Suppression massive de "+count+" contacts. Pour confirmer, saisissez exactement : SUPPRIMER "+count);
+    if(typed!=="SUPPRIMER "+count){showToast("Suppression annulée : confirmation incorrecte.");return;}
+  }
+  try{
+    const data=await sqlScreenBulk({action:"bulk-retire",scope});
+    clearContactSelection();selectedContactId="";
+    await sqlScreenAfterBulk();
+    showToast(data.replayed?"Suppression déjà enregistrée.":data.retired+" contact(s) supprimé(s) et vérifié(s) ; "+data.referencesCleared+" lien(s) retiré(s).");
+  }catch(error){
+    showToast(error.message+" — vérifiez avant de recommencer.");
+    await loadAdminStateFromApi();
+  }
+}
+async function sqlScreenListFromSelection() {
+  let scope;
+  try{scope=sqlScreenSelectionScope();}catch(error){showToast(error.message);return;}
+  const name=prompt("Nom de la liste manuelle");
+  if(name===null)return;
+  const clean=String(name).trim().slice(0,120);
+  if(!clean){showToast("Saisissez un nom valide.");return;}
+  try{
+    let data=await sqlScreenBulk({action:"bulk-list",scope,name:clean});
+    if(data.needsConfirmation){
+      if(!confirm(data.skipped+" fiche(s) sur "+data.total+" n’ont pas d’identifiant unique (doublons historiques) et ne peuvent pas être ajoutées à une liste manuelle. Créer la liste sans elles ?"))return;
+      data=await sqlScreenBulk({action:"bulk-list",scope,name:clean,allowPartial:true});
+    }
+    clearContactSelection();
+    await sqlScreenAfterBulk();
+    if(data.id){adminFilters.activeSavedContactSearchId=data.id;sqlContactScreen.key="";renderAdmin();}
+    showToast(data.replayed?"Liste déjà créée.":"Liste manuelle créée : "+data.members+" contact(s)"+(data.skipped?" ; "+data.skipped+" fiche(s) sans identifiant unique ignorée(s).":"."));
+  }catch(error){
+    showToast(error.message+" — vérifiez avant de recommencer.");
+    await loadAdminStateFromApi();
+  }
+}
+async function sqlScreenKeywordPreview(scope,listId,add,remove) {
+  const target=sqlScreenBulkScope(scope,listId);
+  const data=await sqlScreenBulk({action:"bulk-keywords",dryRun:true,scope:target,add,remove},false);
+  return {sql:true,scope:{...target,expected:data.targets},add,remove,targets:data.targets,changed:data.changed,samples:data.samples||[]};
+}
+function sqlScreenKeywordPreviewHtml(preview) {
+  const rows=preview.samples.map(item=>'<tr><td>'+text(contactDisplayName(item.contact||{}))+'</td><td><strong>keywords</strong> : '+text((item.keywords||[]).join(", "))+'</td></tr>').join("");
+  return '<section class="bulk-contact-card bulk-contact-preview"><h4>Vérification avant enregistrement</h4><p><strong>'+preview.changed+' fiche(s) à modifier</strong> parmi '+preview.targets+' contacts du périmètre.</p>'+
+    (preview.add.length?'<p><strong>Ajout : </strong>'+text(preview.add.join(", "))+'</p>':"")+(preview.remove.length?'<p><strong>Retrait : </strong>'+text(preview.remove.join(", "))+'</p>':"")+
+    (preview.changed?'<div class="bulk-contact-preview-table"><table><thead><tr><th>Contact</th><th>Mots-clés après modification</th></tr></thead><tbody>'+rows+'</tbody></table></div><p>Aperçu des '+preview.samples.length+' premières fiches. Le serveur revérifie le périmètre à l’enregistrement.</p><button type="button" class="primary-action" data-bulk-commit '+(bulkContactUpdate.busy?"disabled":"")+'>'+(bulkContactUpdate.busy?"Enregistrement…":"Confirmer la modification de "+preview.changed+" fiche(s)")+'</button>':'<p>Aucune fiche à modifier.</p>')+'</section>';
+}
+async function sqlScreenKeywordCommit(preview) {
+  if(!confirm("Modifier les mots-clés de "+preview.changed+" fiche(s) ? Cette opération modifie la base."))return null;
+  const data=await sqlScreenBulk({action:"bulk-keywords",scope:preview.scope,add:preview.add,remove:preview.remove});
+  await sqlScreenAfterBulk();
+  return data;
 }
