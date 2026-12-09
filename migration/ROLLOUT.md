@@ -240,3 +240,93 @@ Il met encore à jour dans MariaDB les métadonnées contenues dans le gros JSON
 séparer ces métadonnées reste indispensable avant la bascule. Ne pas utiliser
 ce chemin avec des écrans ouverts sur l'ancien stockage ; pas de double
 écriture ni de réconciliation automatique. Aucun courrier n'est envoyé.
+
+### Séparer l’état administratif des fiches dans la copie
+Sur une base de répétition suffixée `_migration`, déjà pourvue du miroir exact
+et de la copie de travail, créer `migration_admin_metadata_v1` avec
+`migration/admin_metadata_rehearsal.sql`, puis exécuter
+`php migration/load_admin_metadata.php`. L’initialisation échoue si une
+fiche manque, diffère du JSON, ou si les métadonnées existent déjà. Elle garde
+l’empreinte de l’état historique et pointe vers une seule photographie.
+
+Avec `SITE_SQL_ADMIN_COMPACT === true`, la route administrative de répétition
+`api/admin.php?action=sql-metadata-rehearsal` lit cet état sans la liste des
+contacts. Son POST accepte seulement le réglage de navigation mobile, avec
+jeton de session et version récente. Les sauvegardes de dossiers décès de
+répétition et le contrôle de références avant archivage utilisent les mêmes
+métadonnées. Le JSON d’origine n’est plus réécrit dans ces parcours de
+répétition. Aucun écran de production n’utilise encore ces routes. Le mode
+normal garde son comportement tant que l’intégration n’est pas achevée.
+
+
+## Rattrapage de la photographie déjà copiée (PR #40)
+
+**Ce parcours est une préparation sur copie isolée, pas la bascule Hostinger.**
+La table `migration_contacts_v1` est une photographie historique vérifiée au
+moment de sa création. Ne pas relancer `contacts_set_based.sql` dessus.
+Si le JSON a changé depuis, l'ancienne initialisation des métadonnées refuse
+à juste titre de continuer.
+
+Pour répéter le rattrapage sur une base suffixée `_migration`, partir du
+miroir historique et du JSON actuel cohérent. Fermer les accès d'écriture
+à cette copie (y compris les tâches automatiques, autres API et anciens
+onglets) et les laisser fermés pendant toute la préparation. Ne pas
+réutiliser une copie de travail où l'atelier a déjà enregistré des fiches.
+
+1. Si elles n'existent pas encore, créer les tables avec
+   `contacts_write_rehearsal.sql` (copie SQL du miroir, pas une nouvelle
+   extraction du JSON), `contact_keyword_index.sql`,
+   `admin_metadata_rehearsal.sql` et `contact_snapshot_catchup.sql`.
+   Ne pas appliquer ces DDL à un atelier déjà indexé.
+2. Exécuter `php migration/reconcile_contact_snapshot.php --frozen-rehearsal`.
+   L'outil verrouille l'état source et l'index, exige une copie de travail
+   encore identique au miroir, applique les différences par position
+   (créations, modifications, déplacements et suppressions), puis contrôle
+   le nombre et le contenu de chaque ligne par ordinal. Il ne modifie ni
+   le miroir ni le JSON. Les doublons et les IDs absents sont conservés.
+   Les seuls résultats CLI sont des compteurs.
+3. Exporter **la copie de travail** (pas le miroir ancien) en privé :
+   `SELECT ordinal, HEX(payload) FROM migration_contacts_work_v1 ORDER BY ordinal`.
+   Exécuter `node migration/contact_identity_audit.cjs contacts.tsv metadata.json`
+   avec les métadonnées du même état figé, puis
+   `node migration/contact_keyword_projection.cjs contacts.tsv > projection.jsonl`.
+   Contrôler le succès du processus avant l'étape suivante.
+4. Exécuter `php migration/load_contact_keyword_index.php projection.jsonl --reconciled`
+   puis `php migration/load_admin_metadata.php --reconciled`. Les chargeurs
+   refusent une empreinte de JSON différente de celle enregistrée au rattrapage.
+   Les empreintes des fiches projetées sont contrôlées individuellement.
+5. Pour la recette synthétique :
+   `bash migration/rehearse_contact_catchup.sh /chemin/absolu/vers/mariadb-12.3.4-linux-systemd-x86_64`.
+   Ce test nécessite PHP/PDO MySQL, Node et MariaDB et ne lit aucune
+   configuration du site. Il couvre un changement de fiche, une insertion,
+   un déplacement, une suppression, un doublon, un ID absent, la dérive du
+   JSON et la conservation des deux sources historiques.
+
+Le rattrapage ne déduit pas d'identité métier à partir d'une position :
+si une insertion décale un long suffixe, de nombreuses positions devront
+être réécrites. C'est un coût de préparation ponctuel, non celui d'une
+écriture applicative. Le balayage JSON_TABLE et la vérification exhaustive
+doivent être mesurés sur une base représentative ; ils peuvent dépasser
+la limite SQL de l'hébergeur. La transaction annule les changements en cas
+d'échec. Ne pas utiliser un ordinal historique comme lien métier.
+
+### Barrière de bascule
+
+Tant que les écrans et toutes les API n'ont pas été raccordés au même
+stockage, ne définir aucun drapeau d'activation sur la base de production
+et ne pas déployer cette PR comme version migrée. En particulier, les
+écritures historiques de `api/admin.php` et les destinataires des campagnes
+doivent être traités, et les anciens clients ne doivent plus pouvoir
+écrire dans le JSON après activation.
+
+Pour la future fenêtre Hostinger : arrêter toutes les écritures, attendre
+la fin des requêtes en cours, rattraper la photographie jusqu'à l'état
+figé, vérifier le contenu et les références, préparer l'index et les
+métadonnées, puis basculer une seule autorité de stockage. La réouverture
+des écritures exige aussi une stratégie de retour SQL vers JSON qui
+préserve les créations, suppressions, ordre et métadonnées post-bascule.
+Le JSON original doit rester intact : une simple réactivation de
+l'ancien code après des écritures SQL ne suffit pas. Le mécanisme de
+report inverse et le verrou commun à toutes les API ne sont pas encore
+implémentés. **Aucune commande de bascule de production n'est autorisée
+par cette étape.**

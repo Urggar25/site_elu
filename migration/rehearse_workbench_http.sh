@@ -46,7 +46,7 @@ INSERT INTO admin_state (id,state_json) VALUES (1,'{"localContacts":[
 {"id":"AMBIGUOUS","firstName":"Agathe","city":"Vesoul"}
 ],"deathCases":[{"id":"D1","deceasedId":"NOM_ZOE_00_00_0000"}]}');
 SQL
-cat "$here/contacts_set_based.sql" "$here/contacts_write_rehearsal.sql" "$here/contact_keyword_index.sql" >>"$work/fixture.sql"
+cat "$here/contacts_set_based.sql" "$here/contacts_write_rehearsal.sql" "$here/contact_keyword_index.sql" "$here/admin_metadata_rehearsal.sql" >>"$work/fixture.sql"
 "$base/bin/mariadbd" --no-defaults --bootstrap --basedir="$base" --datadir="$work/data" \
     --skip-networking <"$work/fixture.sql" >"$work/bootstrap.log" 2>&1 || { cat "$work/bootstrap.log" >&2; exit 1; }
 "$base/bin/mariadbd" --no-defaults --basedir="$base" --datadir="$work/data" --socket='' \
@@ -79,7 +79,8 @@ GRANT SELECT ON synthetic_migration.migration_contact_index_ready_v1 TO 'rehears
 GRANT SELECT, INSERT ON synthetic_migration.migration_contact_alias_v1 TO 'rehearsal_cli'@'127.0.0.1';
 GRANT SELECT, INSERT ON synthetic_migration.migration_contact_lifecycle_v1 TO 'rehearsal_cli'@'127.0.0.1';
 GRANT SELECT ON synthetic_migration.migration_contact_index_lock_v1 TO 'rehearsal_cli'@'127.0.0.1';
-GRANT SELECT, UPDATE ON synthetic_migration.admin_state TO 'rehearsal_cli'@'127.0.0.1';
+GRANT SELECT ON synthetic_migration.admin_state TO 'rehearsal_cli'@'127.0.0.1';
+GRANT SELECT, UPDATE ON synthetic_migration.migration_admin_metadata_v1 TO 'rehearsal_cli'@'127.0.0.1';
 SQL
 cat >"$work/site/api/db.php" <<PHP
 <?php
@@ -87,6 +88,7 @@ define('SITE_SQL_CONTACT_WORKBENCH', true);
 define('SITE_SQL_CONTACT_FILTERS', true);
 define('SITE_SQL_CONTACT_LIFECYCLE', true);
 define('SITE_SQL_DEATH_ENTITY_REHEARSAL', true);
+define('SITE_SQL_ADMIN_COMPACT', true);
 define('SITE_SESSION_NAME', 'rehearsal_contacts');
 define('DB_NAME', 'synthetic_migration');
 define('DB_HOST', '127.0.0.1');
@@ -114,6 +116,38 @@ post() {
 }
 [[ $(http -b "$admin" -H 'Content-Type: application/json' --data '{"action":"page"}' -o "$work/no-csrf" "$api") == 403 ]]
 [[ $(post '{"action":"search-page"}' before-index.json) == 503 ]]
+metaurl="$web/admin.php?action=sql-metadata-rehearsal"
+[[ $(http -o "$work/meta-unauth" "$metaurl") == 401 ]]
+[[ $(http -b "$mod" -o "$work/meta-mod" "$metaurl") == 403 ]]
+[[ $(http -b "$admin" -o "$work/meta-before" "$metaurl") == 503 ]]
+load_metadata() {
+  "$php" -r '
+    require $argv[1];
+    $db = new PDO("mysql:host=127.0.0.1;port=".$argv[2].";dbname=synthetic_migration;charset=utf8mb4","root","",[
+        PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false
+    ]);
+    try { echo json_encode(sql_admin_load_compact($db)) ."\n"; }
+    catch (Throwable $e) { fwrite(STDERR,"Fixture metadata load refused: ".$e->getMessage()."\n"); exit(2); }
+  ' "$here/../api/contact_sql_metadata.php" "$dbport"
+}
+"${client[@]}" synthetic_migration -e "UPDATE migration_contacts_v1 SET payload=JSON_SET(payload,'$.city','Mutated') WHERE ordinal=1"
+if load_metadata 2>/dev/null; then exit 13; fi
+"${client[@]}" synthetic_migration -e "UPDATE migration_contacts_v1 m JOIN (SELECT j.ordinal,j.payload FROM admin_state a CROSS JOIN JSON_TABLE(a.state_json,'$.localContacts[*]' COLUMNS (ordinal FOR ORDINALITY,payload JSON PATH '$')) j WHERE a.id=1 AND j.ordinal=1) x ON x.ordinal=m.ordinal SET m.payload=x.payload"
+load_metadata >"$work/compact-initialized.json"
+if load_metadata 2>/dev/null; then exit 14; fi
+[[ $(http -b "$admin" -o "$work/compact-before.json" "$metaurl") == 200 ]]
+
+version=$(node -pe 'JSON.parse(require("fs").readFileSync(process.argv[1])).version' "$work/compact-before.json")
+meta_post() {
+  http -b "$admin" -H "X-Contact-Workbench-Token: $token" -H 'Content-Type: application/json' --data "$1" -o "$work/$2" "$metaurl"
+}
+changes="{\"version\":\"$version\",\"changes\":{\"mobileAdminMenu\":[\"contacts\",\"death\"]}}"
+[[ $(http -b "$admin" -H 'Content-Type: application/json' --data "$changes" -o "$work/meta-csrf" "$metaurl") == 403 ]]
+[[ $(meta_post "${changes/mobileAdminMenu/localContacts}" compact-contacts-refused.json) == 400 ]]
+[[ $(meta_post "$changes" compact-saved.json) == 200 ]] || { cat "$work/compact-saved.json"; exit 16; }
+[[ $(meta_post "$changes" compact-stale.json) == 409 ]]
+
+
 "${client[@]}" --batch --raw --skip-column-names synthetic_migration \
   -e 'SELECT ordinal,HEX(payload) FROM migration_contacts_v1 ORDER BY ordinal' >"$work/index.tsv"
 node "$here/contact_keyword_projection.cjs" "$work/index.tsv" >"$work/index.jsonl"
@@ -197,8 +231,12 @@ SELECT COUNT(*) FROM migration_contacts_v1;
 SELECT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.phone')) FROM migration_contacts_v1 WHERE ordinal=1;
 SELECT JSON_UNQUOTE(JSON_EXTRACT(state_json,'$.localContacts[0].phone')) FROM admin_state WHERE id=1;
 SELECT JSON_LENGTH(JSON_EXTRACT(state_json,'$.deathCases')) FROM admin_state WHERE id=1;
-SELECT JSON_LENGTH(JSON_EXTRACT(state_json,'$.deathCases[1].relatives')) FROM admin_state WHERE id=1;
+SELECT JSON_LENGTH(JSON_EXTRACT(state_json,'$.deathCases[1].relatives')) FROM migration_admin_metadata_v1 WHERE id=1;
+SELECT JSON_LENGTH(JSON_EXTRACT(state_json,'$.deathCases')) FROM migration_admin_metadata_v1 WHERE id=1;
+SELECT BINARY SHA2(a.state_json,256)=BINARY m.source_sha256 FROM admin_state a JOIN migration_admin_metadata_v1 m ON a.id=m.id;
+SELECT JSON_CONTAINS_PATH(state_json,'one','$.localContacts') FROM migration_admin_metadata_v1 WHERE id=1;
 " >"$work/preservation.txt"
+[[ $(http -b "$admin" -o "$work/compact-after.json" "$metaurl") == 200 ]]
 python3 - "$work" <<'PY'
 import json
 from pathlib import Path
@@ -225,11 +263,18 @@ assert read("renamed-row")["record"]["contact"]["firstName"]=="Anna"
 assert "référencée" in read("linked-refused")["error"]
 assert "ambiguë" in read("ambiguous-refused")["error"]
 assert "9" not in read("retirement-search")["ordinals"]
-assert (w/"preservation.txt").read_text().splitlines()==["5","2","1:3","3","8","00123","00123","2","0"]
+assert (w/"preservation.txt").read_text().splitlines()==["5","2","1:3","3","8","00123","00123","1","0","2","1","0"]
 death_contact=read("death-row")["record"]["contact"]
 assert death_contact["phone"]=="00097" and death_contact["custom"]=={"kept":[]}
 assert death_contact["deathDateApprox"]=="2026-01-02" and death_contact["keywords"]==death_contact["tags"]==["décès"]
 assert read("death-filter")["ordinals"]==["1","3"]
 assert read("death-created")["verified"] and read("death-relative")["verified"]
+assert read("compact-initialized")=={"contacts":8,"verified":True}
+assert len(read("compact-before")["state"]["deathCases"])==1
+assert "localContacts" not in read("compact-before")["state"]
+assert len(read("compact-after")["state"]["deathCases"])==2 and "localContacts" not in read("compact-after")["state"]
+assert read("compact-after")["state"]["mobileAdminMenu"]==["contacts","death"]
+assert read("compact-after")["version"]>read("compact-saved")["version"]>read("compact-before")["version"]
+assert read("compact-saved")["verified"]
 print("HTTP rehearsal OK: death-case create/edit, stale guard, reference and date validation, atomic rollback, SQL index and untouched legacy contacts; default-off, session/role/CSRF, paging, save/two-writer conflict/re-read, create, idempotency, stable rename, protected soft retirement, raw mirror and source untouched.")
 PY

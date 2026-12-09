@@ -1,0 +1,126 @@
+<?php
+declare(strict_types=1);
+
+/** Opt-in scaffold for staging only. No fallback to a different source if enabled. */
+function sql_admin_compact_enabled(): bool
+{
+    return defined('SITE_SQL_ADMIN_COMPACT') && SITE_SQL_ADMIN_COMPACT === true
+        && defined('DB_NAME') && preg_match('/^[a-zA-Z0-9_]+_migration$/D', DB_NAME) === 1;
+}
+
+function sql_admin_metadata_table(bool $staging): string
+{
+    return $staging && sql_admin_compact_enabled() ? 'migration_admin_metadata_v1' : 'admin_state';
+}
+
+/** Initialize metadata from the same exact state as the populated raw contact mirror. */
+function sql_admin_load_compact(PDO $db, bool $reconciled = false): array
+{
+    $dbName=$db->query('SELECT DATABASE()')->fetchColumn();
+    if ($db->inTransaction() || !is_string($dbName) || !preg_match('/^[a-zA-Z0-9_]+_migration$/D',$dbName)) {
+        throw new LogicException('Initialisation réservée à une base de répétition.');
+    }
+    $db->beginTransaction();
+    try {
+        // Same lock order as the catch-up and index loader.
+        if ($reconciled) {
+            require_once __DIR__.'/contact_sql_snapshot.php';
+            if (!$db->query('SELECT id FROM migration_contact_index_lock_v1 WHERE id=1 FOR UPDATE')->fetchColumn()) {
+                throw new RuntimeException('Verrou index absent.');
+            }
+            $snapshot=contact_snapshot_require_reconciled($db);
+            $indexed=$db->query('SELECT indexed_rows FROM migration_contact_index_ready_v1 WHERE id=1')->fetchColumn();
+            if ($indexed===false || (int)$indexed!==$snapshot['count']) throw new RuntimeException('Index non vérifié.');
+        }
+        $sourceTable=$reconciled ? 'migration_contacts_work_v1' : 'migration_contacts_v1';
+        $lock=$db->query('SELECT id FROM admin_state WHERE id=1 FOR UPDATE');
+        if (!$lock->fetchColumn()) throw new RuntimeException('Source absente.');
+        $lock->closeCursor();
+        if ($db->query('SELECT id FROM migration_admin_metadata_v1 WHERE id=1 FOR UPDATE')->fetchColumn()) {
+            throw new RuntimeException('Métadonnées déjà initialisées.');
+        }
+        // Verify bytes and order, not a row count alone. Null/empty IDs are deliberately preserved.
+        $proof=$db->query("SELECT COUNT(*) AS expected,
+            (SELECT COUNT(*) FROM {$sourceTable}) AS copied,
+            COALESCE(SUM(m.ordinal IS NULL OR BINARY m.payload<>BINARY j.payload),0) AS mismatches
+            FROM admin_state a CROSS JOIN JSON_TABLE(a.state_json,'$.localContacts[*]' COLUMNS (
+                ordinal FOR ORDINALITY, payload JSON PATH '$' ERROR ON EMPTY ERROR ON ERROR
+            )) j LEFT JOIN {$sourceTable} m ON m.ordinal=j.ordinal WHERE a.id=1")->fetch(PDO::FETCH_ASSOC);
+        $source=$db->query("SELECT JSON_TYPE(JSON_EXTRACT(state_json,'$.localContacts')) AS type,
+                JSON_LENGTH(state_json,'$.localContacts') AS expected
+            FROM admin_state WHERE id=1")->fetch(PDO::FETCH_ASSOC);
+        if (!$source || $source['type']!=='ARRAY' || !$proof || (int)$proof['expected']!==(int)$source['expected']
+            || (int)$proof['expected']!==(int)$proof['copied'] || (int)$proof['mismatches']!==0) {
+            throw new RuntimeException('Le miroir ne correspond pas à la source.');
+        }
+        $insert=$db->prepare("INSERT INTO migration_admin_metadata_v1 (id,state_json,updated_at,source_sha256,source_contact_count)
+            SELECT id, JSON_REMOVE(state_json,'$.localContacts'), updated_at, SHA2(state_json,256), ?
+            FROM admin_state WHERE id=1");
+        $insert->execute([(int)$proof['expected']]);
+        $verified=$db->query("SELECT COUNT(*) FROM migration_admin_metadata_v1 m JOIN admin_state a ON a.id=m.id
+            WHERE m.id=1 AND BINARY m.source_sha256=BINARY SHA2(a.state_json,256)
+              AND BINARY m.state_json=BINARY JSON_REMOVE(a.state_json,'$.localContacts')")->fetchColumn();
+        if ($insert->rowCount()!==1 || (int)$verified!==1) throw new RuntimeException('Métadonnées non vérifiées.');
+        $db->commit();
+        return ['contacts'=>(int)$proof['expected'],'verified'=>true];
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        throw $e;
+    }
+}
+
+
+final class SqlAdminMetadataConflict extends RuntimeException {}
+
+/** Existing admin "changes" payload, excluding collections not yet adapted to SQL. */
+function sql_admin_save_compact(PDO $db,array $changes,string $version,array $actor): string
+{
+    if (!sql_admin_compact_enabled() || $db->inTransaction()) {
+        throw new LogicException('Écriture de répétition indisponible.');
+    }
+    $dbName=$db->query('SELECT DATABASE()')->fetchColumn();
+    if (!is_string($dbName) || !preg_match('/^[a-zA-Z0-9_]+_migration$/D',$dbName)) {
+        throw new LogicException('Écriture hors copie de test refusée.');
+    }
+    // Reference-bearing collections use their own contracts until their validation is ported.
+    $paths=['mobileAdminMenu'];
+    if (!$changes || array_diff(array_keys($changes),$paths) || !preg_match('/^\d{1,12}\.\d{6}$/D',$version)) {
+        throw new InvalidArgumentException('Données compactes ou version invalides.');
+    }
+    $encode=static fn($v)=>json_encode($v,JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    $bind=[];
+    $clauses=[];
+    foreach ($changes as $key=>$value) {
+        if (!is_array($value) || !array_is_list($value)) throw new InvalidArgumentException('Collection invalide.');
+        $bind[]='$.' . $key;
+        $bind[]=$encode($value);
+        $clauses[]='?, JSON_EXTRACT(?,\'$\')';
+    }
+    $bind[]=$encode($actor);
+    $db->beginTransaction();
+    try {
+        $current=$db->query('SELECT CAST(UNIX_TIMESTAMP(updated_at) AS CHAR)
+             FROM migration_admin_metadata_v1 WHERE id=1 FOR UPDATE')->fetchColumn();
+        if (!is_string($current)) throw new RuntimeException('Métadonnées SQL non initialisées.');
+        if (!hash_equals($current,$version)) throw new SqlAdminMetadataConflict('Métadonnées modifiées, recharge la page.');
+        $update=$db->prepare("UPDATE migration_admin_metadata_v1 SET state_json=JSON_SET(state_json,"
+            . implode(',',$clauses)
+            . ",'$.activityLog',JSON_ARRAY_INSERT(COALESCE(JSON_EXTRACT(state_json,'$.activityLog'),JSON_ARRAY()),'$[0]',JSON_EXTRACT(?,'$'))),
+             updated_at=GREATEST(NOW(6), updated_at + INTERVAL 1 MICROSECOND) WHERE id=1");
+        $update->execute($bind);
+        if ($update->rowCount()!==1) throw new RuntimeException('Modification non vérifiée.');
+        $next=$db->query('SELECT CAST(UNIX_TIMESTAMP(updated_at) AS CHAR) FROM migration_admin_metadata_v1 WHERE id=1')->fetchColumn();
+        if (!is_string($next) || $next===$version) throw new RuntimeException('Version non vérifiée.');
+        foreach ($changes as $key=>$sent) {
+            $read=$db->prepare('SELECT JSON_EXTRACT(state_json, ?) FROM migration_admin_metadata_v1 WHERE id=1');
+            $read->execute(['$.' . $key]);
+            $saved=json_decode((string)$read->fetchColumn(),true,512,JSON_THROW_ON_ERROR);
+            if ($saved!==$sent) throw new RuntimeException('Collection non vérifiée.');
+        }
+        $db->commit();
+        return $next;
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        throw $e;
+    }
+}
