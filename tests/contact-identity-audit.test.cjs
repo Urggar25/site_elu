@@ -28,6 +28,12 @@ const lines = [
     assert.deepEqual(result.references.deathCases,{total:2,resolved:1,ambiguous:1,missing:0});
     assert.deepEqual(result.references.calendarEvents,{total:2,resolved:0,ambiguous:1,missing:1});
     assert.deepEqual(result.references.savedContactSearches,{total:2,resolved:1,ambiguous:1,missing:0});
+    const candidates=await audit(Readable.from(lines),{
+        deathCases:[{deceasedId:"old"}],calendarEvents:[{contactIds:["DU_PAS_ELODIE_02_03_1990"]}]
+    },source,[1,2,3,4,8,1]);
+    assert.deepEqual(candidates.deletionCheck,{selected:5,found:4,notFound:1,
+        missingLegacyId:1,ambiguousIdentity:3,linked:3,noKnownObstacle:0});
+    await assert.rejects(audit(Readable.from(lines),{},source,["1"]),/invalid/);
     await assert.rejects(audit(Readable.from([lines[2]]),{},source),/sequence/);
     console.log("Contact identity rehearsal: canonical IDs, duplicate/shadow IDs and references OK");
 })().catch(error=>{console.error(error);process.exitCode=1;});

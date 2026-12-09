@@ -186,3 +186,12 @@ renvoie les ordinaux par page et `search-export` les objets JSON par page ;
 c'est un contrat d'intégration, **pas** encore la migration des exports
 Excel ou des envois. Les dates, champs personnalisés, listes sauvegardées,
 activité liée et mode de tri de l'écran d'origine ne sont pas basculés.
+
+Pour préparer l'adaptation des suppressions, l'audit accepte un troisième
+fichier facultatif : une liste JSON privée d'ordinaux de cette photographie
+(exemple fictif `[1,2]`). Il compte les cibles absentes et celles dont
+l'identité est absente, ambiguë ou liée à un dossier, agenda, courrier ou
+autre module. Le compteur « noKnownObstacle » n'autorise aucune suppression :
+il ne vaut que pour les collections et l'instant de l'audit. Il faudra
+revalider et traiter les références dans la transaction applicative, pas
+pendant la projection. Cet outil ne supprime ni n'écrit de données.

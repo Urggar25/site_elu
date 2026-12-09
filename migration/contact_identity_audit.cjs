@@ -62,10 +62,21 @@ function* references(state) {
   yield ["savedContactSearches", rows(state.savedContactSearches, [], ["includeIds","excludeIds","snapshotIds"])];
 }
 
-async function audit(input, metadata, source) {
+function parseDeletionOrdinals(values) {
+  if (!Array.isArray(values) || !values.length || values.length>20000
+    || values.some(v=>!Number.isSafeInteger(v) || v<1)) {
+    throw Error("Deletion candidate ordinals are invalid");
+  }
+  return new Set(values);
+}
+
+async function audit(input, metadata, source, requestedOrdinals = null) {
   // A zero value marks ambiguity. The index only contains identities and ordinals.
   const match = new Map(), historical = new Map();
   const project = indexedIdentity(loadIdentity(source));
+  const selected = requestedOrdinals === null ? null : parseDeletionOrdinals(requestedOrdinals);
+  const candidates = new Map(), selectedAliases = new Map();
+
   const counts = {contacts:0, absentOrInvalidIds:0, legacyIdDuplicateGroups:0,
                   changedByLegacyNormalization:0, conflictingIdentityGroups:0, references:{}};
   const add = (map, id, ordinal) => {
@@ -94,6 +105,19 @@ async function audit(input, metadata, source) {
       if (add(match, legacy, ordinal)) counts.conflictingIdentityGroups++;
     }
     if (add(match, canonical, ordinal)) counts.conflictingIdentityGroups++;
+    if (selected?.has(ordinal)) {
+      const row = {missingLegacyId:legacy===null,ambiguousIdentity:false,linked:false};
+      candidates.set(ordinal,row);
+      for (const id of new Set([legacy,canonical])) {
+        if (id===null) continue;
+        if (!selectedAliases.has(id)) selectedAliases.set(id,[]);
+        selectedAliases.get(id).push(row);
+      }
+    }
+
+  }
+  for (const [id, rows] of selectedAliases) {
+    if (match.get(id)===0) rows.forEach(row=>{ row.ambiguousIdentity=true; });
   }
   for (const [collection, values] of references(metadata)) {
     const result = {total:0, resolved:0, ambiguous:0, missing:0};
@@ -101,6 +125,8 @@ async function audit(input, metadata, source) {
       const id = typeof value === "string" ? value : Number.isSafeInteger(value) ? String(value) : "";
       if (!id) continue;
       result.total++;
+      (selectedAliases.get(id) || []).forEach(row=>{ row.linked=true; });
+
       const hit = match.get(id);
       if (hit === undefined) result.missing++;
       else if (hit === 0) result.ambiguous++;
@@ -108,19 +134,29 @@ async function audit(input, metadata, source) {
     }
     counts.references[collection] = result;
   }
+  if (selected) {
+    const rows=[...candidates.values()];
+    counts.deletionCheck={selected:selected.size,found:rows.length,notFound:selected.size-rows.length,
+      missingLegacyId:rows.filter(r=>r.missingLegacyId).length,
+      ambiguousIdentity:rows.filter(r=>r.ambiguousIdentity).length,
+      linked:rows.filter(r=>r.linked).length,
+      noKnownObstacle:rows.filter(r=>!r.missingLegacyId&&!r.ambiguousIdentity&&!r.linked).length};
+  }
   return counts;
 }
 
 if (require.main === module) {
   (async () => {
-    const [input, meta] = process.argv.slice(2);
-    if (!input || !meta || process.argv.length !== 4) throw Error("Usage: contact_identity_audit.cjs contacts.tsv metadata.json");
+    const [input, meta, list] = process.argv.slice(2);
+    if (!input || !meta || process.argv.length > 5) throw Error("Usage: contact_identity_audit.cjs contacts.tsv metadata.json [candidate-ordinals.json]");
+    const candidateOrdinals = list ? JSON.parse(fs.readFileSync(list,"utf8")) : null;
+    if (list) parseDeletionOrdinals(candidateOrdinals);
     const metadata = JSON.parse(fs.readFileSync(meta,"utf8"));
     if (!metadata || Array.isArray(metadata) || typeof metadata !== "object" || Object.hasOwn(metadata,"localContacts")) {
       throw Error("Metadata must omit the contact collection");
     }
     const source = fs.readFileSync(path.join(__dirname,"..","app.js"),"utf8");
-    console.log(JSON.stringify(await audit(fs.createReadStream(input), metadata, source),null,2));
+    console.log(JSON.stringify(await audit(fs.createReadStream(input), metadata, source, candidateOrdinals),null,2));
   })().catch(() => {
     // JSON parser/stream errors can include raw personal data or private paths.
     console.error("Identity rehearsal failed; no data was written.");
