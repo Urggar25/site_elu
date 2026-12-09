@@ -141,7 +141,7 @@ function sqlScreenKeywordChoices() {
   return [...choices.values()].sort((a,b)=>a.label.localeCompare(b.label,"fr",{sensitivity:"base"}));
 }
 function sqlScreenSectionAllowed(section) {
-  return ["contacts","contact-io","death","documents","mail-templates","mobile-menu","parliament","activity","users"].includes(section);
+  return ["contacts","contact-io","death","documents","mail-templates","mobile-menu","parliament","activity","users","calendar","campaign-events","permanence","team"].includes(section);
 }
 
 async function sqlScreenExport(format) {
@@ -195,11 +195,22 @@ function sqlScreenRefRow(row) {
   const c=sqlScreenRow(row);
   return {...c,id:row.linkId};
 }
-function sqlScreenRefIds() {
-  const ids=new Set();
-  for(const item of adminState.deathCases||[]){
-    if(item.deceasedId)ids.add(item.deceasedId);
-    for(const relative of item.relatives||[])if(relative.contactId)ids.add(relative.contactId);
+function sqlScreenRefIds(section=activeAdminSection) {
+  const ids=new Set(),add=id=>{if(typeof id==="string"&&id)ids.add(id);};
+  if(section==="death")for(const item of adminState.deathCases||[]){
+    add(item.deceasedId);
+    for(const relative of item.relatives||[])add(relative.contactId);
+  }
+  if(section==="calendar"||section==="campaign-events"){
+    for(const item of adminState.calendarEvents||[]){
+      add(item.contactId);for(const id of item.contactIds||[])add(id);
+      for(const rows of Object.values(item.attendanceByDate||{}))for(const row of rows)add(row.contactId);
+    }
+    for(const item of adminState.campaignEvents||[])for(const row of item.participants||[])add(row.contactId);
+  }
+  if(section==="permanence"||section==="team"){
+    for(const item of adminState.permanenceRequests||[])add(item.contactId);
+    for(const item of adminState.teamTasks||[])add(item.linkedContactId);
   }
   return [...ids];
 }
@@ -221,7 +232,7 @@ function sqlScreenEnsureDeathRefs() {
   .finally(()=>{
     if(!sqlContactScreen.active||generation!==sqlContactScreen.request)return;
     sqlContactScreen.refsPending=false;
-    if(activeAdminSection==="death")renderAdmin();
+    if(["death","calendar","campaign-events","permanence","team"].includes(activeAdminSection))renderAdmin();
   });
   return false;
 }
@@ -280,7 +291,7 @@ async function sqlScreenSaveDeath(updates,operation,previousState) {
   }finally{sqlContactScreen.busy=false;adminStateSaveCount=Math.max(0,adminStateSaveCount-1);}
 }
 
-const sqlScreenIndependentKeys=new Set(["documents","documentFolders","mailTemplates","mobileAdminMenu","parliamentWork"]);
+const sqlScreenIndependentKeys=new Set(["documents","documentFolders","mailTemplates","mobileAdminMenu","parliamentWork","calendarEvents","calendarEventCategories","campaignEvents","permanenceRequests","teamTasks","localFolders","teamFolders","permanenceKeywords"]);
 async function sqlScreenSaveMetadata(payload,version=adminStateVersion) {
   if(!payload||!payload.changes||payload.state||payload.entityUpdates)throw new Error("Cette sauvegarde n'est pas encore raccordée au SQL.");
   const entries=Object.entries(payload.changes);
@@ -291,4 +302,22 @@ async function sqlScreenSaveMetadata(payload,version=adminStateVersion) {
   if(data.verified!==true||!data.version)throw new Error("Sauvegarde SQL non confirmée.");
   adminStateVersion=String(data.version);
   return data;
+}
+
+/** Bounded picker for existing calendar and participation controls. */
+async function sqlScreenBusinessSearch(input,results,excludeIds,kind) {
+  const query=input.value.trim(),signature=String((Number(results.dataset.sqlSearchSerial)||0)+1);
+  results.dataset.sqlSearchSerial=signature;
+  if(query.length<2){results.textContent="Saisissez au moins deux caractères.";return;}
+  results.textContent="Recherche SQL…";
+  try{
+    const data=await sqlScreenRequest({action:"page",filters:{q:normalizeName(query),linkOnly:true,includeDeceased:false,page:1,perPage:100}});
+    if(!results.isConnected||results.dataset.sqlSearchSerial!==signature||input.value.trim()!==query)return;
+    const excluded=new Set(excludeIds);
+    const matches=(data.rows||[]).filter(row=>row.linkId&&!excluded.has(row.linkId)).slice(0,12).map(sqlScreenRefRow);
+    const marker={"calendar":"data-calendar-add-contact","campaign":"data-campaign-major-add","attendance":"data-attendance-add"}[kind];
+    if(!marker)throw new Error("Recherche inconnue.");
+    for(const contact of matches)sqlContactScreen.refs.set(contact.id,contact);
+    results.innerHTML=matches.map(contact=>'<button type="button" class="calendar-contact-result" '+marker+'="'+attr(contact.id)+'"><strong>'+text(contactDisplayName(contact))+'</strong><small>'+text([contact.city,contact.mobile||contact.phone,contact.email].filter(Boolean).join(" · "))+'</small></button>').join("")||"<small>Aucun contact correspondant.</small>";
+  }catch(error){if(results.isConnected&&results.dataset.sqlSearchSerial===signature)results.textContent=error.message;}
 }
