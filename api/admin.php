@@ -1119,6 +1119,59 @@ if (($_GET['action'] ?? '') === 'sql-death-entity-rehearsal') {
     }
 }
 
+// The existing screen has one opt-in storage authority in an isolated database.
+// Old clients cannot submit full-state or entity updates while this flag is set.
+if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true) {
+    require_once __DIR__.'/contact_sql_screen.php';
+    header('Cache-Control: private, no-store');
+    if (!contact_screen_enabled()) json_response(['ok'=>false,'error'=>'Configuration SQL de recette invalide.'],503);
+    $actor=require_moderator();
+    $method=$_SERVER['REQUEST_METHOD'] ?? '';
+    $route=$_GET['action'] ?? '';
+    if (empty($_SESSION['contact_screen_csrf'])) $_SESSION['contact_screen_csrf']=bin2hex(random_bytes(32));
+    $token=$_SESSION['contact_screen_csrf'];
+    session_write_close();
+    try {
+        $database=db();
+        contact_screen_ready($database);
+        if ($method==='GET' && $route==='version') {
+            $version=(string)$database->query('SELECT CAST(UNIX_TIMESTAMP(updated_at) AS CHAR) FROM migration_admin_metadata_v1 WHERE id=1')->fetchColumn();
+            json_response(['ok'=>true,'version'=>$version,'storage'=>'sql-screen']);
+        }
+        if ($method==='GET' && $route==='') {
+            $meta=contact_screen_state($database);
+            $keywords=$database->query('SELECT CONVERT(k.keyword_id USING utf8mb4) AS id,COUNT(*) AS total FROM migration_contact_keyword_v1 k JOIN migration_contacts_work_v1 c ON c.ordinal=k.ordinal JOIN migration_contact_search_v1 s ON s.ordinal=k.ordinal WHERE c.retired=0 AND s.institution=0 GROUP BY k.keyword_id')->fetchAll(PDO::FETCH_ASSOC);
+            json_response(['ok'=>true,'storage'=>'sql-screen','state'=>$meta['state'],'version'=>$meta['version'],'csrf'=>$token,'keywords'=>$keywords,
+                'permissions'=>['moderate'=>true,'publish'=>can_collaborate($actor),'admin'=>can_administer($actor)]]);
+        }
+        if ($method!=='POST' || $route!=='sql-screen') json_response(['ok'=>false,'error'=>'Cette action historique est désactivée pendant la recette SQL.'],409);
+        if (!is_string($_SERVER['HTTP_X_CONTACT_SCREEN_TOKEN'] ?? null)||!hash_equals($token,$_SERVER['HTTP_X_CONTACT_SCREEN_TOKEN'])) json_response(['ok'=>false,'error'=>'Jeton de session invalide.'],403);
+        if (strtolower(trim(explode(';',$_SERVER['CONTENT_TYPE'] ?? '')[0]))!=='application/json') json_response(['ok'=>false,'error'=>'Type invalide.'],415);
+        $raw=file_get_contents('php://input',false,null,0,1048577);
+        if ($raw===false||strlen($raw)>1048576) json_response(['ok'=>false,'error'=>'Requête trop volumineuse.'],413);
+        $input=json_decode($raw,true,32,JSON_THROW_ON_ERROR);
+        if (!is_array($input)) throw new InvalidArgumentException('Requête invalide.');
+        if (($input['action'] ?? '')==='page') {
+            $database->beginTransaction();
+            $meta=contact_screen_state($database);
+            $result=contact_screen_page($database,$input['filters'] ?? [],$meta['state']);
+            $database->commit();
+            json_response(['ok'=>true,'storage'=>'sql-screen','version'=>$meta['version']]+$result);
+        }
+        $result=contact_screen_mutate($database,$input,$actor);
+        json_response(['ok'=>true,'verified'=>true]+$result);
+    } catch (ContactSqlRevisionConflict | ContactSqlProtected $e) {
+        if (isset($database)&&$database->inTransaction()) $database->rollBack();
+        json_response(['ok'=>false,'error'=>$e->getMessage()],409);
+    } catch (InvalidArgumentException | JsonException | TypeError $e) {
+        if (isset($database)&&$database->inTransaction()) $database->rollBack();
+        json_response(['ok'=>false,'error'=>'Critères ou champs SQL invalides.'],400);
+    } catch (Throwable $e) {
+        if (isset($database)&&$database->inTransaction()) $database->rollBack();
+        json_response(['ok'=>false,'error'=>'Stockage SQL de recette indisponible.'],503);
+    }
+}
+
 $user = require_moderator();
 // Authentication and schema initialization are complete. Release the session lock
 // so a large administrative response cannot block other requests from this user.
