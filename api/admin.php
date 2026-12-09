@@ -1203,10 +1203,23 @@ if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true) {
         if ($method!=='POST' || $route!=='sql-screen') json_response(['ok'=>false,'error'=>'Cette action historique est désactivée pendant la recette SQL.'],409);
         if (!is_string($_SERVER['HTTP_X_CONTACT_SCREEN_TOKEN'] ?? null)||!hash_equals($token,$_SERVER['HTTP_X_CONTACT_SCREEN_TOKEN'])) json_response(['ok'=>false,'error'=>'Jeton de session invalide.'],403);
         if (strtolower(trim(explode(';',$_SERVER['CONTENT_TYPE'] ?? '')[0]))!=='application/json') json_response(['ok'=>false,'error'=>'Type invalide.'],415);
-        $raw=file_get_contents('php://input',false,null,0,1048577);
-        if ($raw===false||strlen($raw)>1048576) json_response(['ok'=>false,'error'=>'Requête trop volumineuse.'],413);
+        $raw=file_get_contents('php://input',false,null,0,33554433);
+        if ($raw===false||strlen($raw)>33554432) json_response(['ok'=>false,'error'=>'Requête trop volumineuse.'],413);
         $input=json_decode($raw,true,32,JSON_THROW_ON_ERROR);
         if (!is_array($input)) throw new InvalidArgumentException('Requête invalide.');
+        if (($input['action'] ?? '')!=='metadata-changes' && strlen($raw)>1048576) json_response(['ok'=>false,'error'=>'Requête trop volumineuse.'],413);
+        if (($input['action'] ?? '')==='metadata-changes') {
+            if (!is_array($input['changes'] ?? null)||!is_string($input['version'] ?? null)) throw new InvalidArgumentException('Données compactes invalides.');
+            $operation=clean_string($input['operation'] ?? 'mise a jour',80);
+            if (in_array($operation,['delete','user-role','user-disable','user-reset-password'],true)&&!can_administer($actor)) json_response(['ok'=>false,'error'=>'Action réservée aux administrateurs.'],403);
+            if (in_array($operation,['publish','unpublish','validate'],true)&&!can_collaborate($actor)) json_response(['ok'=>false,'error'=>'Action réservée aux collaborateurs.'],403);
+            $activity=['id'=>bin2hex(random_bytes(12)),'userId'=>$actor['id'],
+                'userName'=>trim(($actor['first_name'] ?? '').' '.($actor['last_name'] ?? '')) ?: $actor['login'],
+                'action'=>$operation,'target'=>clean_string($input['target'] ?? '',120),
+                'detail'=>clean_string($input['detail'] ?? '',500),'createdAt'=>gmdate('c')];
+            $version=sql_screen_save_independent($database,$input['changes'],$input['version'],$activity);
+            json_response(['ok'=>true,'verified'=>true,'version'=>$version]);
+        }
         if (($input['action'] ?? '')==='lookup') {
             json_response(['ok'=>true,'rows'=>contact_screen_lookup($database,$input['ids'] ?? [])]);
         }
@@ -1243,7 +1256,7 @@ if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true) {
         if (($input['action'] ?? '')==='retire'&&!can_administer($actor)) json_response(['ok'=>false,'error'=>'Suppression réservée aux administrateurs.'],403);
         $result=contact_screen_mutate($database,$input,$actor);
         json_response(['ok'=>true,'verified'=>true]+$result);
-    } catch (ContactSqlRevisionConflict | ContactSqlProtected $e) {
+    } catch (ContactSqlRevisionConflict | ContactSqlProtected | SqlAdminMetadataConflict $e) {
         if (isset($database)&&$database->inTransaction()) $database->rollBack();
         json_response(['ok'=>false,'error'=>$e->getMessage()],409);
     } catch (InvalidArgumentException | JsonException | TypeError $e) {
