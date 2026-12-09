@@ -148,5 +148,6 @@ configuration du dépôt ni session réelle n'est utilisée.
 Elle vérifie l'activation par défaut désactivée, les sessions et droits, le
 jeton du formulaire, la pagination, la sauvegarde, le refus d'une révision
 périmée et la relecture. Elle vérifie aussi que le miroir et le JSON source
-restent inchangés. Le test de deux écritures simultanées et la recette sur
-copie restaurée restent des conditions de bascule.
+restent inchangés. Deux processus PHP concurrents sont également testés : un
+seul enregistrement réussit pour la même révision. La recette sur copie
+restaurée reste une condition de bascule.

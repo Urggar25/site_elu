@@ -6,8 +6,9 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 base=${1:?Usage: rehearse_workbench_http.sh /absolute/path/to/MariaDB}
 php=${PHP_BIN:-php}
 work=$(mktemp -d /tmp/site-elu-http-test.XXXXXXXX)
-sql_pid='' php_pid=''
+sql_pid='' php_pid='' php2_pid=''
 clean() {
+    if [[ -n "$php2_pid" ]]; then kill "$php2_pid" 2>/dev/null || true; wait "$php2_pid" 2>/dev/null || true; fi
     if [[ -n "$php_pid" ]]; then kill "$php_pid" 2>/dev/null || true; wait "$php_pid" 2>/dev/null || true; fi
     if [[ -n "$sql_pid" ]]; then kill "$sql_pid" 2>/dev/null || true; wait "$sql_pid" 2>/dev/null || true; fi
     rm -rf -- "$work"
@@ -17,11 +18,11 @@ mkdir -p "$work/data" "$work/site/api" "$work/site/assets" "$work/sessions"
 cp "$here/../api/config.php" "$here/../api/"contact_sql_*.php "$work/site/api/"
 cp "$here/../assets/"contact-sql-workbench.{css,js} "$work/site/assets/"
 "$php" -r 'if (!in_array("mysql", PDO::getAvailableDrivers(), true)) exit(2);'
-read -r dbport webport < <(python3 - <<'PY'
+read -r dbport webport web2port < <(python3 - <<'PY'
 import socket
-with socket.socket() as a,socket.socket() as b:
-    a.bind(("127.0.0.1",0)); b.bind(("127.0.0.1",0))
-    print(a.getsockname()[1],b.getsockname()[1])
+with socket.socket() as a, socket.socket() as b, socket.socket() as c:
+    for sock in (a,b,c): sock.bind(("127.0.0.1",0))
+    print(*(sock.getsockname()[1] for sock in (a,b,c)))
 PY
 )
 "$base/scripts/mariadb-install-db" --no-defaults --basedir="$base" --datadir="$work/data" \
@@ -45,6 +46,8 @@ cat "$here/contacts_set_based.sql" "$here/contacts_write_rehearsal.sql" >>"$work
 sql_pid=$!
 "$php" -d session.save_path="$work/sessions" -S "127.0.0.1:$webport" -t "$work/site" >"$work/php.log" 2>&1 &
 php_pid=$!
+"$php" -d session.save_path="$work/sessions" -S "127.0.0.1:$web2port" -t "$work/site" >"$work/php2.log" 2>&1 &
+php2_pid=$!
 client=("$base/bin/mariadb" --no-defaults --protocol=TCP --host=127.0.0.1 --port="$dbport" --user=root --skip-ssl)
 for n in {1..20}; do
   if "${client[@]}" -e 'SELECT 1' >"$work/ping.log" 2>&1; then break; fi
@@ -96,8 +99,19 @@ post() {
 [[ $(post '{"action":"save","ordinal":"1","revision":"1","patch":{"phone":"00097"}}' saved.json) == 200 ]]
 [[ $(post '{"action":"save","ordinal":"1","revision":"1","patch":{"phone":"00090"}}' stale.json) == 409 ]]
 [[ $(post '{"action":"by-ordinal","ordinal":"1"}' reload.json) == 200 ]]
+# Separate PHP processes, shared MariaDB and a common expected revision:
+# one writer must win, the other must receive 409 and leave no extra journal entry.
+post '{"action":"save","ordinal":"2","revision":"1","patch":{"phone":"00011"}}' race-a.json >"$work/race-a.status" &
+race1=$!
+http -b "$admin" -H "X-Contact-Workbench-Token: $token" -H 'Content-Type: application/json' \
+  --data '{"action":"save","ordinal":"2","revision":"1","patch":{"phone":"00022"}}' \
+  -o "$work/race-b.json" "http://127.0.0.1:$web2port/api/contact_sql_workbench_api.php" >"$work/race-b.status" &
+race2=$!
+wait "$race1"; wait "$race2"
+
 "${client[@]}" --batch --skip-column-names synthetic_migration -e "
 SELECT COUNT(*) FROM migration_contacts_journal_v1;
+SELECT revision FROM migration_contacts_work_v1 WHERE ordinal=2;
 SELECT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.phone')) FROM migration_contacts_v1 WHERE ordinal=1;
 SELECT JSON_UNQUOTE(JSON_EXTRACT(state_json,'$.localContacts[0].phone')) FROM admin_state WHERE id=1;
 " >"$work/preservation.txt"
@@ -112,6 +126,7 @@ assert read("following")["records"][0]["contact"]["id"]=="SYNTH_B"
 assert read("saved")=={"ok":True,"verified":True,"revision":"2"}
 assert read("reload")["record"]["contact"]["phone"]=="00097"
 assert read("reload")["record"]["contact"]["custom"]["kept"]==[]
-assert (w/"preservation.txt").read_text().splitlines()==["1","00123","00123"]
-print("HTTP rehearsal OK: default-off, session/role/CSRF, paging, save/conflict/re-read, raw mirror and source untouched.")
+assert sorted((w/("race-"+k+".status")).read_text() for k in ("a","b"))==["200","409"]
+assert (w/"preservation.txt").read_text().splitlines()==["2","2","00123","00123"]
+print("HTTP rehearsal OK: default-off, session/role/CSRF, paging, save/two-writer conflict/re-read, raw mirror and source untouched.")
 PY
