@@ -189,13 +189,14 @@ function contact_screen_value($value,int $depth=0): void {
         foreach ($value as $v) contact_screen_value($v,$depth+1);
     }
 }
-function contact_screen_mutate(PDO $db,array $input,array $actor): array {
+function contact_screen_mutate(PDO $db,array $input,array $actor,bool $import=false): array {
     $action=$input['action'] ?? '';
     $receipt=$input['receipt'] ?? '';
     if (!in_array($action,['create','edit','retire'],true)||!is_string($receipt)||!preg_match('/^[a-f0-9]{32,64}$/D',$receipt)) throw new InvalidArgumentException('Opération invalide.');
     if ($action==='retire'&&!can_administer($actor)) throw new ContactSqlProtected('Suppression réservée aux administrateurs.');
     $hash=hash('sha256',json_encode($input,JSON_THROW_ON_ERROR));
-    $db->beginTransaction();
+    if (!$import) $db->beginTransaction();
+    elseif (!$db->inTransaction()) throw new LogicException('Transaction import requise.');
     try {
         if (!$db->query('SELECT id FROM migration_contact_index_lock_v1 WHERE id=1 FOR UPDATE')->fetchColumn()) throw new ContactSqlProtected('Index absent.');
         contact_screen_ready($db);
@@ -203,7 +204,7 @@ function contact_screen_mutate(PDO $db,array $input,array $actor): array {
         $prior=contact_lifecycle_statement($db,'SELECT ordinal,revision,request_sha256 FROM migration_contact_lifecycle_v1 WHERE receipt=?',[$receipt])->fetch(PDO::FETCH_ASSOC);
         if ($prior) {
             if (!hash_equals($prior['request_sha256'],$hash)) throw new ContactSqlProtected('Reçu réutilisé.');
-            $db->commit();return ['ordinal'=>(string)$prior['ordinal'],'revision'=>(string)$prior['revision'],'version'=>$meta['version'],'replayed'=>true];
+            if (!$import) $db->commit();return ['ordinal'=>(string)$prior['ordinal'],'revision'=>(string)$prior['revision'],'version'=>$meta['version'],'replayed'=>true];
         }
         $patch=$input['fields'] ?? [];
         if (!is_array($patch)||count($patch)>150||($action==='retire'&&$patch)) throw new InvalidArgumentException('Champs invalides.');
@@ -213,8 +214,9 @@ function contact_screen_mutate(PDO $db,array $input,array $actor): array {
             contact_screen_value($v);
         }
         if ($action==='create') {
-            if (!is_string($patch['lastName'] ?? null)||trim($patch['lastName'])==='') throw new InvalidArgumentException('Nom requis.');
-            $id='SQL_'.strtoupper(bin2hex(random_bytes(16)));
+            if (!$import && (!is_string($patch['lastName'] ?? null)||trim($patch['lastName'])==='')) throw new InvalidArgumentException('Nom requis.');
+            $id=$import && isset($input['importId']) ? $input['importId'] : 'SQL_'.strtoupper(bin2hex(random_bytes(16)));
+            if (!is_string($id)||$id===''||strlen($id)>768) throw new InvalidArgumentException('Identifiant importé invalide.');
             if (contact_lifecycle_statement($db,'SELECT 1 FROM migration_contact_alias_v1 WHERE alias_id=?',[$id])->fetchColumn()) throw new RuntimeException('Identifiant déjà attribué.');
             $base=['id'=>$id,'createdAt'=>gmdate('c'),'comments'=>[],'category'=>'autre','keywords'=>[],'tags'=>[]];
             $payload=json_encode((object)$base,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE);
@@ -281,8 +283,8 @@ function contact_screen_mutate(PDO $db,array $input,array $actor): array {
         $activity=['id'=>bin2hex(random_bytes(12)),'userId'=>$actor['id'],'userName'=>trim(($actor['first_name']??'').' '.($actor['last_name']??''))?:$actor['login'],'action'=>$action,'target'=>'contact','detail'=>'SQL','createdAt'=>gmdate('c')];
         contact_lifecycle_statement($db,"UPDATE migration_admin_metadata_v1 SET state_json=JSON_SET(state_json,'$.activityLog',JSON_ARRAY_INSERT(COALESCE(JSON_EXTRACT(state_json,'$.activityLog'),JSON_ARRAY()),'$[0]',JSON_EXTRACT(?,'$'))),updated_at=GREATEST(NOW(6),updated_at+INTERVAL 1 MICROSECOND) WHERE id=1",[json_encode($activity,JSON_THROW_ON_ERROR)]);
         $version=(string)$db->query('SELECT CAST(UNIX_TIMESTAMP(updated_at) AS CHAR) FROM migration_admin_metadata_v1 WHERE id=1')->fetchColumn();
-        $db->commit();return ['ordinal'=>(string)$ordinal,'revision'=>(string)$revision,'version'=>$version,'replayed'=>false];
-    } catch (Throwable $e) {if ($db->inTransaction()) $db->rollBack();throw $e;}
+        if (!$import) $db->commit();return ['ordinal'=>(string)$ordinal,'revision'=>(string)$revision,'version'=>$version,'replayed'=>false];
+    } catch (Throwable $e) {if (!$import&&$db->inTransaction()) $db->rollBack();throw $e;}
 }
 
 /** Build a verified export into a private, automatically removed temporary stream. */
@@ -331,4 +333,46 @@ function contact_screen_export(PDO $db,array $input,array $metadata) {
         rewind($file);
         return [$file,$format,$count];
     } catch (Throwable $e) {fclose($file);throw $e;}
+}
+
+/** Imported IDs are resolved exactly against the alias table; never guess on ambiguity.
+ * A row without an ID is a new row, even if its names match another row.
+ * Bound the isolated rehearsal batch; all rows commit together or none do.
+ */
+function contact_screen_import(PDO $db,array $rows,array $actor): array {
+    if (!$rows||count($rows)>5000) throw new InvalidArgumentException('Import limité à 5 000 fiches par lot en recette.');
+    $db->beginTransaction();
+    try {
+        if (!$db->query('SELECT id FROM migration_contact_index_lock_v1 WHERE id=1 FOR UPDATE')->fetchColumn()) throw new ContactSqlProtected('Index absent.');
+        contact_screen_ready($db);
+        $meta=contact_screen_state($db,true);
+        $allowed=contact_screen_fields($meta['state']);
+        $seen=[];$created=0;$edited=0;
+        foreach ($rows as $record) {
+            if (!is_array($record)) throw new InvalidArgumentException('Fiche importée invalide.');
+            $id=$record['id'] ?? '';
+            if (is_int($id)) $id=(string)$id;
+            if ($id===null) $id='';
+            if (!is_string($id)||strlen($id)>768) throw new InvalidArgumentException('Identifiant importé invalide.');
+            $patch=array_intersect_key($record,$allowed);
+            if (!$patch) throw new InvalidArgumentException('Fiche importée vide.');
+            if (isset($patch['keywords'])&&!is_array($patch['keywords'])) $patch['keywords']=array_values(array_filter(array_map('trim',preg_split('/[,;]/',(string)$patch['keywords'])?:[]),'strlen'));
+            $request=['action'=>'create','receipt'=>bin2hex(random_bytes(16)),'fields'=>$patch];
+            if ($id!=='') {
+                if (isset($seen[$id])) throw new ContactSqlProtected('Identifiant répété dans le fichier : import annulé.');
+                $seen[$id]=true;
+                $matches=contact_lifecycle_statement($db,'SELECT ordinal FROM migration_contact_alias_v1 WHERE alias_id=? LIMIT 2',[$id])->fetchAll(PDO::FETCH_COLUMN);
+                if (count($matches)>1) throw new ContactSqlProtected('Identifiant importé ambigu : import annulé.');
+                if ($matches) {
+                    $old=contact_lifecycle_record($db,(int)$matches[0]);
+                    if (!$old||(int)$old['retired']===1) throw new ContactSqlProtected('Identifiant importé retiré.');
+                    $request['action']='edit';$request['ordinal']=(string)$old['ordinal'];$request['revision']=(string)$old['revision'];
+                } else $request['importId']=$id;
+            }
+            contact_screen_mutate($db,$request,$actor,true);
+            if ($request['action']==='create') $created++;else $edited++;
+        }
+        $db->commit();
+        return ['imported'=>$created+$edited,'created'=>$created,'edited'=>$edited,'verified'=>true];
+    } catch (Throwable $e) {if ($db->inTransaction()) $db->rollBack();throw $e;}
 }
