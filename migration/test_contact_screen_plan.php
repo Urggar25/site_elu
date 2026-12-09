@@ -14,7 +14,7 @@ screen_assert(in_array('elo%',$plan['args'],true),'Prefix escape');
 screen_assert(str_contains($plan['order'],'DESC'),'Sorting');
 screen_assert(contact_screen_like('A_%!')==='A!_!%!!','LIKE escape');
 screen_assert(contact_screen_slug(' A_B ')==='a-b','Slug');
-foreach (['deletedField','id','name"') as $field) {
+foreach (['deletedField','id','name"'] as $field) {
     $rejected=false;
     try {contact_screen_plan(['rules'=>[['field'=>$field,'op'=>'contains','value'=>'a']]],$meta);}
     catch (InvalidArgumentException $e) {$rejected=true;}
