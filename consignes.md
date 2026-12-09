@@ -58,3 +58,14 @@ Incident : la création de dossiers décès a dépassé la limite PHP de 2 Gio a
 - Pour les décès, conserver les contrôles de concurrence, de doublons et les mises à jour ciblées des destinataires. Ne pas remplacer toute la collection depuis un état navigateur ancien.
 - Avant déploiement : vérifier syntaxe PHP/JS et tester création, destinataire, génération de courrier et rechargement sur une base représentative de production, y compris identifiants avec underscores, tableau vide et deux sessions. Mesurer le pic de mémoire PHP; il ne doit pas dépendre du nombre de contacts pour une mutation individuelle.
 - À terme, normaliser les contacts et dossiers dans des tables SQL indexées plutôt que dans un document JSON géant; les opérations JSON restent coûteuses côté serveur SQL même si PHP ne lit qu'un enregistrement.
+
+## Performance — règles du 9 décembre 2026
+
+- Préparer les filtres et index d'activité une seule fois par recherche, jamais pour chaque contact.
+- Utiliser des Map/Set pour les rapprochements par identifiant. Ne pas multiplier les parcours imbriqués des contacts.
+- Conserver les géométries cartographiques tant que leur source reste identique.
+- Ne pas réessayer automatiquement une écriture dont le résultat est incertain. Vérifier la persistance avant de recommencer.
+- Conserver les contrôles d'accès, les transactions et les vérifications ciblées des écritures. Ne jamais charger toute la collection des contacts pour une mutation individuelle.
+- Synchronisation périodique à 30 secondes, avec contrôle immédiat au retour sur la fenêtre et notification entre onglets. Tester la concurrence et les formulaires en cours de saisie.
+- Mesurer sur un jeu de données représentatif : durée des requêtes, volume transféré, mémoire PHP, temps de recherche et rendu. Ne pas annoncer de gains mesurés sans benchmark.
+- Toute migration du JSON global vers des tables relationnelles doit être progressive, sauvegardée, réversible et validée avant bascule.
