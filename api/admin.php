@@ -668,7 +668,7 @@ function admin_entity_read(PDO $database, string $path, bool $sqlDeath=false): ?
     return is_array($row) ? $row : null;
 }
 
-function write_admin_entity_updates(array $updates, array $user, string $operation, string $target, string $detail, bool $sqlDeath = false): void
+function write_admin_entity_updates(array $updates, array $user, string $operation, string $target, string $detail, bool $sqlDeath = false, ?string $expectedMetadataVersion = null): void
 {
     $allowedCollections = ['localContacts', 'specialLetters', 'deathCases', 'permanenceRequests'];
     if (!$updates || count($updates) > 6) {
@@ -687,6 +687,10 @@ function write_admin_entity_updates(array $updates, array $user, string $operati
         $lock = $database->query('SELECT id FROM ' . $stateTable . ' WHERE id = 1 FOR UPDATE');
         if (!$lock->fetchColumn()) throw new RuntimeException('Etat administration introuvable.');
         $lock->closeCursor();
+        if ($expectedMetadataVersion!==null) {
+            $current=(string)$database->query('SELECT CAST(UNIX_TIMESTAMP(updated_at) AS CHAR) FROM '.$stateTable.' WHERE id=1')->fetchColumn();
+            if (!hash_equals($current,$expectedMetadataVersion)) throw new ContactSqlRevisionConflict('Métadonnées modifiées, rechargez la page.');
+        }
         foreach ($updates as $update) {
             $collection = (string) ($update['collection'] ?? '');
             $id = clean_string($update['id'] ?? '', 160);
@@ -1203,6 +1207,17 @@ if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true) {
         if ($raw===false||strlen($raw)>1048576) json_response(['ok'=>false,'error'=>'Requête trop volumineuse.'],413);
         $input=json_decode($raw,true,32,JSON_THROW_ON_ERROR);
         if (!is_array($input)) throw new InvalidArgumentException('Requête invalide.');
+        if (($input['action'] ?? '')==='lookup') {
+            json_response(['ok'=>true,'rows'=>contact_screen_lookup($database,$input['ids'] ?? [])]);
+        }
+        if (($input['action'] ?? '')==='death-entity') {
+            require_once __DIR__.'/contact_sql_admin_bridge.php';
+            if (!is_array($input['entityUpdates'] ?? null)||!is_string($input['version'] ?? null)) throw new InvalidArgumentException('Dossier ou version invalide.');
+            contact_sql_death_batch($input['entityUpdates']);
+            write_admin_entity_updates($input['entityUpdates'],$actor,clean_string($input['operation'] ?? 'mise a jour',80),'dossier deces','SQL',true,$input['version']);
+            $version=(string)$database->query('SELECT CAST(UNIX_TIMESTAMP(updated_at) AS CHAR) FROM migration_admin_metadata_v1 WHERE id=1')->fetchColumn();
+            json_response(['ok'=>true,'verified'=>true,'version'=>$version]);
+        }
         if (($input['action'] ?? '')==='page') {
             $database->beginTransaction();
             $meta=contact_screen_state($database);
