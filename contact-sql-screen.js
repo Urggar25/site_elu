@@ -146,7 +146,7 @@ function sqlScreenKeywordChoices() {
   return [...choices.values()].sort((a,b)=>a.label.localeCompare(b.label,"fr",{sensitivity:"base"}));
 }
 function sqlScreenSectionAllowed(section) {
-  return ["contacts","contact-io","death","documents","mail-templates","mobile-menu","parliament","activity","users","calendar","campaign-events","permanence","team","saved-contact-searches"].includes(section);
+  return ["contacts","contact-io","death","documents","mail-templates","mobile-menu","parliament","activity","users","calendar","campaign-events","permanence","team","saved-contact-searches","mail-campaigns"].includes(section);
 }
 
 async function sqlScreenExport(format) {

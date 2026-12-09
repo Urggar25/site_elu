@@ -48,6 +48,7 @@ echo "Contact SQL bulk rules OK\n";
 
 // Identity keys: expected values produced by bulkKey in bulk-contact-update.js.
 require __DIR__.'/../api/contact_sql_excel.php';
+require __DIR__.'/../api/contact_sql_mail.php';
 foreach ([
     ["DUPONT", "Jean", "Lure", "city", "[\"dupont\",\"jean\",\"lure\"]"],
     ["D'ARTAGNAN-Été", "  Jean-Pierre  Marie", "Saint-Étienne", "city", "[\"d artagnan ete\",\"jean pierre\",\"saint etienne\"]"],
@@ -232,6 +233,18 @@ bulk_assert($payload(2)['email'] === 'zoe@example.test', 'Aucune écriture parti
 $db->exec("UPDATE migration_contacts_work_v1 SET payload=JSON_SET(payload,'$.city','Gray'),revision=revision+1 WHERE ordinal=4");
 $moved = $match([$key('PETIT', 'Hélène', 'Gray'), $key('PETIT', 'Hélène', 'Vesoul')], $all);
 bulk_assert(array_column($moved['matches'], 'ordinal') === ['4'] && $moved['matches'][0]['key'] === $key('PETIT', 'Hélène', 'Gray'), 'Index périmé recalculé');
+
+// Mail campaign recipients from an exact SQL list.
+$db->exec("UPDATE migration_contacts_work_v1 SET payload=JSON_SET(payload,'$.email','zoe@example.test','$.emailCampaignStatus','oui') WHERE ordinal=2");
+$db->exec("UPDATE migration_contacts_work_v1 SET payload=JSON_SET(payload,'$.email','ZOE@example.test','$.emailCampaignStatus','Opt-in') WHERE ordinal=4");
+$db->exec("UPDATE migration_contacts_work_v1 SET payload=JSON_SET(payload,'$.email','paul@example.test','$.emailCampaignStatus','oui') WHERE ordinal=5");
+$db->exec("UPDATE migration_contacts_work_v1 SET payload=JSON_SET(payload,'$.email','nina@example.test','$.emailCampaignStatus','non') WHERE ordinal=6");
+$db->exec("UPDATE migration_admin_metadata_v1 SET state_json=JSON_ARRAY_APPEND(state_json,'$.savedContactSearches',JSON_EXTRACT('{\"id\":\"M1\",\"name\":\"Mail\",\"listType\":\"manual\",\"includeIds\":[\"C2\",\"C4\",\"C5\",\"C1\"],\"excludeIds\":[],\"filters\":{}}','$')) WHERE id=1");
+$optedIn = static fn(array $c): bool => in_array(strtolower((string)($c['emailCampaignStatus'] ?? '')), ['oui', 'opt-in'], true);
+$mail = contact_mail_recipients($db, $meta(), 'M1', [], $optedIn);
+bulk_assert($mail['members'] === 2 && array_column($mail['recipients'], 'email') === ['zoe@example.test'] && $mail['recipients'][0]['firstName'] === 'Zoé', 'Destinataires : doublon, décès et fiche retirée exclus');
+bulk_assert(contact_mail_recipients($db, $meta(), 'M1', ['zoe@example.test' => true], $optedIn)['recipients'] === [], 'Désinscription respectée');
+bulk_throws(fn() => contact_mail_recipients($db, $meta(), 'absente', [], $optedIn), InvalidArgumentException::class, 'Liste inconnue refusée');
 
 // Historical sources untouched.
 bulk_assert((string)$db->query('SELECT SHA2(GROUP_CONCAT(payload ORDER BY ordinal),256) FROM migration_contacts_v1')->fetchColumn() === $snapshot, 'Miroir inchangé');

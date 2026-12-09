@@ -2,9 +2,16 @@
 declare(strict_types=1);
 require __DIR__ . '/config.php';
 
-// No delivery or legacy recipient resolution from the isolated SQL screen mode.
-if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true) {
-    json_response(['ok'=>false,'error'=>'Campagnes désactivées pendant la recette SQL.'],409);
+/** Contacts stored in SQL: recipients come from the compiled saved list, never from the historical JSON. */
+function mailer_sql_storage(): bool {
+    if (!defined('SITE_SQL_CONTACT_SCREEN') || SITE_SQL_CONTACT_SCREEN !== true) return false;
+    require_once __DIR__ . '/contact_sql_mail.php';
+    if (!contact_screen_enabled()) json_response(['ok'=>false,'error'=>'Configuration SQL de recette invalide.'],503);
+    return true;
+}
+/** An isolated rehearsal database never sends a real email: every delivery is simulated and recorded. */
+function mailer_simulation(): bool {
+    return defined('DB_NAME') && preg_match('/^[a-zA-Z0-9_]+_migration$/D', (string)DB_NAME) === 1;
 }
 
 // Envois transactionnels en masse via Brevo. Clé API et adresse expéditrice UNIQUEMENT côté serveur.
@@ -32,6 +39,7 @@ function mailer_setup(): void {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 }
 function mailer_configured(): bool {
+    if (mailer_simulation()) return true;
     return defined('BREVO_API_KEY') && trim((string) BREVO_API_KEY) !== ''
         && defined('CAMPAIGN_FROM_EMAIL') && filter_var(CAMPAIGN_FROM_EMAIL, FILTER_VALIDATE_EMAIL);
 }
@@ -46,6 +54,10 @@ function mailer_origin_check(): void {
     }
 }
 function mailer_admin_state(): array {
+    if (mailer_sql_storage()) {
+        contact_screen_ready(mailer_db());
+        return contact_screen_state(mailer_db())['state'];
+    }
     $stmt = mailer_db()->query('SELECT state_json FROM admin_state WHERE id=1');
     $state = json_decode((string) ($stmt->fetchColumn() ?: '{}'), true);
     return is_array($state) ? $state : [];
@@ -167,7 +179,8 @@ function mailer_summary(string $id): array {
     $stmt = mailer_db()->prepare('SELECT c.*, COUNT(r.id) AS total,
         SUM(CASE WHEN r.status="pending" THEN 1 ELSE 0 END) AS pending,
         SUM(CASE WHEN r.status="sent" THEN 1 ELSE 0 END) AS sent,
-        SUM(CASE WHEN r.status="failed" THEN 1 ELSE 0 END) AS failed
+        SUM(CASE WHEN r.status="failed" THEN 1 ELSE 0 END) AS failed,
+        SUM(CASE WHEN r.status="simulated" THEN 1 ELSE 0 END) AS simulated
         FROM mail_campaigns c LEFT JOIN mail_campaign_recipients r ON r.campaign_id=c.id
         WHERE c.id=? GROUP BY c.id');
     $stmt->execute([$id]); return $stmt->fetch() ?: [];
@@ -192,6 +205,10 @@ function mailer_send_brevo(string $email, string $subject, string $body): array 
     if ($code >= 200 && $code < 300) return [true, ''];
     return [false, substr($err ?: ('Prestataire email HTTP ' . $code), 0, 250)];
 }
+function mailer_sender_email(): string {
+    if (defined('CAMPAIGN_FROM_EMAIL') && filter_var(CAMPAIGN_FROM_EMAIL, FILTER_VALIDATE_EMAIL)) return (string)CAMPAIGN_FROM_EMAIL;
+    return mailer_simulation() ? 'simulation@recette.invalid' : '';
+}
 function mailer_unsubscribe(): void {
     $token = (string)($_GET['token'] ?? '');
     if (!preg_match('/^[a-f0-9]{48}$/', $token)) { http_response_code(404); exit('Lien invalide.'); }
@@ -212,8 +229,8 @@ $user = require_user();
 if (!can_collaborate($user)) json_response(['ok' => false, 'error' => 'Accès réservé aux collaborateurs.'], 403);
 if ($_SERVER['REQUEST_METHOD'] === 'GET') {
     if ($action === 'status') json_response([
-        'ok' => true, 'configured' => mailer_configured(),
-        'senderEmail' => mailer_configured() ? (string)CAMPAIGN_FROM_EMAIL : '',
+        'ok' => true, 'configured' => mailer_configured(), 'simulation' => mailer_simulation(), 'storage' => mailer_sql_storage() ? 'sql' : 'json',
+        'senderEmail' => mailer_sender_email(),
         'senderName' => mailer_configured() && defined('CAMPAIGN_FROM_NAME') ? (string)CAMPAIGN_FROM_NAME : '',
     ]);
     if ($action === 'history') {
@@ -239,8 +256,10 @@ if ($action === 'preview' || $action === 'prepare') {
     if (!$search || !$template || !trim((string)($template['subject'] ?? '')) || !trim((string)($template['body'] ?? ''))) {
         json_response(['ok' => false, 'error' => 'Recherche ou modèle invalide.'], 400);
     }
+    $sql = mailer_sql_storage();
     // Keep server-side recipient selection aligned with the search rules actually supported by PHP.
     // Reject unsupported filters instead of silently ignoring exclusions (potentially sending to extra people).
+    // In SQL storage the list is compiled exactly, whatever its type.
     $rules = is_array($search['filters'] ?? null) ? $search['filters'] : [];
     $unsupported = !empty($search['sourceIds']) || !empty($search['isSnapshot']) || in_array(($search['listType'] ?? 'dynamic'), ['manual', 'hybrid'], true)
         || (($rules['fieldJoinMode'] ?? 'AND') === 'OR') || !empty($rules['activityKind']);
@@ -250,11 +269,25 @@ if ($action === 'preview' || $action === 'prepare') {
             break;
         }
     }
-    if ($unsupported) json_response(['ok' => false, 'error' => 'Cette recherche avancée n’est pas compatible avec les campagnes email. Utilisez une liste avec filtres classiques.'], 400);
-    $recipients = mailer_recipients($state, $search);
-    if ($action === 'preview') json_response(['ok' => true, 'total' => count($recipients),
+    if ($unsupported && !$sql) json_response(['ok' => false, 'error' => 'Cette recherche avancée n’est pas compatible avec les campagnes email. Utilisez une liste avec filtres classiques.'], 400);
+    $members = null;
+    if ($sql) {
+        $blocked = array_fill_keys(array_map('strtolower', mailer_db()->query('SELECT email FROM mail_suppressions')->fetchAll(PDO::FETCH_COLUMN)), true);
+        try {
+            $resolved = contact_mail_recipients(mailer_db(), $state, $searchId, $blocked, 'mailer_opted_in');
+        } catch (InvalidArgumentException | ContactSqlProtected $error) {
+            json_response(['ok' => false, 'error' => 'Liste inutilisable : ' . $error->getMessage()], 400);
+        }
+        $recipients = $resolved['recipients'];
+        $members = $resolved['members'];
+    } else {
+        $recipients = mailer_recipients($state, $search);
+    }
+    if ($action === 'preview') json_response(['ok' => true, 'total' => count($recipients), 'members' => $members,
+        'simulation' => mailer_simulation(),
         'sample' => array_slice($recipients, 0, 5),
         'excludedNotice' => 'Seuls les contacts avec un statut de consentement explicite et non désinscrits sont retenus.'
+            . ($sql ? ' Les personnes décédées sont exclues.' : '')
     ]);
     if (!mailer_configured()) json_response(['ok' => false, 'error' => 'Configurer BREVO_API_KEY et CAMPAIGN_FROM_EMAIL côté serveur.'], 400);
     if (($data['consentConfirmed'] ?? false) !== true) json_response(['ok' => false, 'error' => 'Confirmez les droits de contact des destinataires.'], 400);
@@ -271,7 +304,7 @@ if ($action === 'preview' || $action === 'prepare') {
     $pdo->beginTransaction();
     try {
         $stmt = $pdo->prepare('INSERT INTO mail_campaigns (id,title,template_id,search_id,created_by,sender_email,status,created_at,updated_at) VALUES (?,?,?,?,?,?,"prepared",NOW(),NOW())');
-        $stmt->execute([$id, (string)($template['title'] ?? 'Campagne'), $templateId, $searchId, $user['id'], (string)CAMPAIGN_FROM_EMAIL]);
+        $stmt->execute([$id, (string)($template['title'] ?? 'Campagne'), $templateId, $searchId, $user['id'], mailer_sender_email()]);
         $stmt = $pdo->prepare('INSERT INTO mail_campaign_recipients (id,campaign_id,email,first_name,last_name,city,subject,body,unsubscribe_token,status) VALUES (?,?,?,?,?,?,?,?,?,"pending")');
         foreach ($recipients as $contact) {
             $token = bin2hex(random_bytes(24));
@@ -302,10 +335,15 @@ if ($action === 'dispatch') {
         // Une requête interrompue pendant l'appel prestataire ne doit pas renvoyer un doublon.
         $stmt = $db->prepare('SELECT 1 FROM mail_suppressions WHERE email=? LIMIT 1');
         $stmt->execute([$recipient['email']]);
-        if ($stmt->fetchColumn()) [$sent, $error] = [false, 'Destinataire désinscrit.'];
-        else [$sent, $error] = mailer_send_brevo($recipient['email'], $recipient['subject'], $recipient['body']);
+        $status = 'failed';
+        if ($stmt->fetchColumn()) $error = 'Destinataire désinscrit.';
+        elseif (mailer_simulation()) [$status, $error] = ['simulated', 'Recette : aucun envoi réel.'];
+        else {
+            [$sent, $error] = mailer_send_brevo($recipient['email'], $recipient['subject'], $recipient['body']);
+            if ($sent) $status = 'sent';
+        }
         $stmt = $db->prepare('UPDATE mail_campaign_recipients SET status=?,error_message=?,processed_at=NOW() WHERE id=? AND status="processing"');
-        $stmt->execute([$sent ? 'sent' : 'failed', $error, $recipient['id']]);
+        $stmt->execute([$status, $error, $recipient['id']]);
     }
     $campaign = mailer_summary($id);
     if ((int)$campaign['pending'] === 0) {

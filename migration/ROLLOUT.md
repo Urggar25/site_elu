@@ -373,3 +373,16 @@ Test sur données fictives (service MariaDB jetable, la base `bulktest_migration
 est supprimée puis recréée) : `CONTACT_BULK_TEST_DB_HOST=127.0.0.1
 CONTACT_BULK_TEST_DB_PASSWORD=… php migration/test_contact_bulk.php`. Sans ces
 variables, seules les règles PHP sont testées. La CI exécute les deux.
+
+## Campagnes mail en mode SQL
+
+`api/mail_campaigns.php` n'est plus bloqué en mode SQL : les destinataires sont
+calculés par `api/contact_sql_mail.php` à partir de la liste compilée par
+`contact_screen_plan`. Listes dynamiques, manuelles, hybrides, fusionnées et
+figées gardent donc leurs critères exacts, sans élargissement. Restent appliqués :
+consentement explicite, adresse valide, désinscriptions, dédoublonnage par
+adresse (ordre historique des fiches), limite de 250 destinataires par campagne
+et de 1 000 par jour et par compte, modèles et variables `{{prenom}}`, `{{nom}}`,
+`{{commune}}`, historique. Les personnes décédées sont exclues.
+Sur une base `*_migration`, tout envoi est simulé (statut `simulated`, aucun appel
+au prestataire), y compris sans clé Brevo.

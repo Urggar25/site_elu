@@ -2,7 +2,7 @@ const STORAGE_KEY = "emeric-salmon-site-v3";
 const SESSION_KEY = "emeric-salmon-current-user";
 const ADMIN_STORAGE_KEY = "emeric-salmon-admin-v2";
 const LEGACY_STORAGE_KEYS = ["emeric-sallmon-site-v3", "emeric-salmon-site-v2", "emeric-salmon-admin-v1"];
-const ASSET_VERSION = "20261209-sql-excel-v1";
+const ASSET_VERSION = "20261209-sql-mail-v1";
 const API_BASE = "api";
 const EVENT_PHOTO_FOLDER_ID = "photos-evenements";
 const IS_LOCAL_MODE = ["localhost", "127.0.0.1", ""].includes(window.location.hostname) || window.location.protocol === "file:";
@@ -3159,6 +3159,7 @@ async function loadMailCampaignOverview() {
     mailCampaignUI.configured = Boolean(status.configured);
     mailCampaignUI.senderEmail = status.senderEmail || "";
     mailCampaignUI.senderName = status.senderName || "";
+    mailCampaignUI.simulation = status.simulation === true;
     mailCampaignUI.history = history.campaigns || [];
     mailCampaignUI.message = "";
   } catch (error) { mailCampaignUI.message = error.message; }
@@ -3185,12 +3186,12 @@ function renderMailCampaigns() {
     <button class="secondary-action" type="button" data-mail-refresh>Rafraîchir</button></header>
     <div class="mail-sender-state ${mailCampaignUI.configured ? "is-ready" : "is-missing"}">
       <strong>Expéditeur : ${text(mailCampaignUI.senderEmail || "Non configuré")}</strong>
-      <p>${mailCampaignUI.configured ? "Connexion au prestataire configurée côté serveur." : "Pour activer l'envoi, renseignez BREVO_API_KEY et CAMPAIGN_FROM_EMAIL dans api/db.php sur votre hébergement. L'adresse doit être vérifiée auprès de Brevo."}</p>
+      <p>${mailCampaignUI.simulation ? "Base de recette : les envois sont simulés et enregistrés, aucun mail réel n'est envoyé." : mailCampaignUI.configured ? "Connexion au prestataire configurée côté serveur." : "Pour activer l'envoi, renseignez BREVO_API_KEY et CAMPAIGN_FROM_EMAIL dans api/db.php sur votre hébergement. L'adresse doit être vérifiée auprès de Brevo."}</p>
     </div>
     <form class="admin-form mail-campaign-form" data-mail-campaign-form>
       <label>Liste de contacts (recherche enregistrée)
         <select name="searchId" required><option value="">Choisir une liste…</option>
-        ${searches.filter(item=>!mailSearchUsesUnsupportedRules(item)).map((item) => `<option value="${attr(item.id)}" ${mailCampaignUI.searchId === item.id ? "selected" : ""}>${text(item.name)}</option>`).join("")}</select>
+        ${searches.filter(item=>sqlContactScreen.active||!mailSearchUsesUnsupportedRules(item)).map((item) => `<option value="${attr(item.id)}" ${mailCampaignUI.searchId === item.id ? "selected" : ""}>${text(item.name)}</option>`).join("")}</select>
       </label>
       <label>Modèle de mail
         <select name="templateId" required><option value="">Choisir un modèle…</option>
@@ -3202,7 +3203,7 @@ function renderMailCampaigns() {
         <button class="secondary-action" type="button" data-admin-section="contacts">Gérer les recherches</button>
       </div>
       ${preview ? `<div class="mail-preview"><h3>${Number(preview.total || 0)} destinataire(s) éligible(s)</h3>
-        <p>La sélection exclut les contacts sans consentement explicite, les adresses invalides, les doublons et les désinscrits.</p>
+        <p>${preview.members != null ? `${Number(preview.members)} fiche(s) dans la liste. ` : ""}La sélection exclut les contacts sans consentement explicite, les adresses invalides, les doublons et les désinscrits${preview.members != null ? ", ainsi que les personnes décédées" : ""}.</p>
         <p>Aperçu : ${(preview.sample || []).map((item) => text(item.email)).join(" · ") || "Aucun destinataire éligible."}</p>
       </div>` : ""}
       <label class="mail-consent-check"><input type="checkbox" name="consentConfirmed" value="1" ${mailCampaignUI.consentConfirmed ? "checked" : ""} />
@@ -3212,7 +3213,7 @@ function renderMailCampaigns() {
     </form>
     ${mailCampaignUI.message ? `<p class="mail-action-message" role="status">${text(mailCampaignUI.message)}</p>` : ""}
     <section class="mail-campaign-history"><h3>Historique des campagnes</h3>
-      ${mailCampaignUI.history.map((item) => `<div class="mail-history-item"><div><strong>${text(item.title)}</strong><small>${text(formatDate(item.created_at))} · ${text(item.sender_email)} · ${Number(item.sent || 0)} envoyé(s), ${Number(item.failed || 0)} échec(s), ${Number(item.pending || 0)} en attente</small></div>
+      ${mailCampaignUI.history.map((item) => `<div class="mail-history-item"><div><strong>${text(item.title)}</strong><small>${text(formatDate(item.created_at))} · ${text(item.sender_email)} · ${Number(item.sent || 0)} envoyé(s), ${Number(item.simulated || 0) ? `${Number(item.simulated)} simulé(s), ` : ""}${Number(item.failed || 0)} échec(s), ${Number(item.pending || 0)} en attente</small></div>
         ${Number(item.pending || 0) > 0 && item.status !== "cancelled" ? `<button class="secondary-action compact" type="button" data-mail-resume="${attr(item.id)}" ${mailCampaignUI.busy ? "disabled" : ""}>Reprendre l'envoi</button>` : ""}
       </div>`).join("") || empty("Aucune campagne.")}
     </section>
@@ -3237,7 +3238,7 @@ async function dispatchMailCampaign(id) {
     for (let step = 0; step < 60; step += 1) {
       const response = await mailCampaignRequest("dispatch", { id });
       const item = response.campaign || {};
-      mailCampaignUI.message = `Campagne : ${Number(item.sent || 0)} envoyé(s), ${Number(item.failed || 0)} échec(s), ${Number(item.pending || 0)} en attente.`;
+      mailCampaignUI.message = `Campagne : ${Number(item.sent || 0)} envoyé(s), ${Number(item.simulated || 0) ? `${Number(item.simulated)} simulé(s), ` : ""}${Number(item.failed || 0)} échec(s), ${Number(item.pending || 0)} en attente.`;
       if (!Number(item.pending || 0)) break;
     }
     const history = await mailCampaignRequest("history");
