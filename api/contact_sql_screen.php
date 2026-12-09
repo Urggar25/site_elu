@@ -84,6 +84,13 @@ function contact_screen_rule(string $field,string $type,string $op,string $value
     } else {
         $test="$norm LIKE ? ESCAPE '!'";$args[]=($op==='starts_with'?'':'%').contact_screen_like($value).'%';
     }
+    // Alias fields are scalar by construction (contact_screen_field_sql returns JSON_QUOTE).
+    // Avoid a correlated JSON_TABLE for every contact; preserve the exact normalization and LIKE pattern.
+    if (in_array($field,['firstName','lastName','usageName','birthName','birthDate'],true)) {
+        $scalar=contact_screen_normal_sql("CONVERT(JSON_UNQUOTE($p) USING utf8mb4)");
+        $test=str_replace($norm,$scalar,$test);
+        return ($neg?'NOT ':'')."($test)";
+    }
     return ($neg?'NOT ':'')."EXISTS (SELECT 1 FROM $rows WHERE $test)";
 }
 function contact_screen_activity(array $metadata,string $kind): array {
@@ -178,10 +185,20 @@ function contact_screen_page(PDO $db,array $filters,array $metadata): array {
     $plan=contact_screen_plan($filters,$metadata);
     $total=(int)contact_lifecycle_statement($db,'SELECT COUNT(*)'.$plan['from'],$plan['args'])->fetchColumn();
     $page=min($page,max(1,(int)ceil($total/$limit)));
-    $rows=contact_lifecycle_statement($db,"SELECT c.ordinal,c.revision,c.contact_id,c.payload,
-        (SELECT CONVERT(a.alias_id USING utf8mb4) FROM migration_contact_alias_v1 a WHERE a.ordinal=c.ordinal
-         AND NOT EXISTS (SELECT 1 FROM migration_contact_alias_v1 o WHERE o.alias_id=a.alias_id AND o.ordinal<>c.ordinal)
-         ORDER BY (a.alias_id=c.contact_id) DESC,a.alias_id LIMIT 1) AS link_id".$plan['from'].' ORDER BY '.$plan['order'].' LIMIT ? OFFSET ?',array_merge($plan['args'],[$limit,($page-1)*$limit]))->fetchAll(PDO::FETCH_ASSOC);
+    // Resolve only the page ordinals before reading wide payloads and computing link IDs.
+    $ids=contact_lifecycle_statement($db,'SELECT c.ordinal'.$plan['from'].' ORDER BY '.$plan['order'].' LIMIT ? OFFSET ?',array_merge($plan['args'],[$limit,($page-1)*$limit]))->fetchAll(PDO::FETCH_COLUMN);
+    $rows=[];
+    if ($ids) {
+        $in=implode(',',array_fill(0,count($ids),'?'));
+        $rows=contact_lifecycle_statement($db,"SELECT c.ordinal,c.revision,c.contact_id,c.payload,
+            (SELECT CONVERT(a.alias_id USING utf8mb4) FROM migration_contact_alias_v1 a WHERE a.ordinal=c.ordinal
+             AND NOT EXISTS (SELECT 1 FROM migration_contact_alias_v1 o WHERE o.alias_id=a.alias_id AND o.ordinal<>c.ordinal)
+             ORDER BY (a.alias_id=c.contact_id) DESC,a.alias_id LIMIT 1) AS link_id
+            FROM migration_contacts_work_v1 c WHERE c.ordinal IN ($in)",$ids)->fetchAll(PDO::FETCH_ASSOC);
+        $byId=[];
+        foreach ($rows as $row) $byId[(string)$row['ordinal']]=$row;
+        $rows=array_map(static fn($id)=>$byId[(string)$id],$ids);
+    }
     $result=[];
     foreach ($rows as $row) {
         $result[]=['ordinal'=>(string)$row['ordinal'],'revision'=>(string)$row['revision'],'historicalId'=>$row['contact_id'],'linkId'=>$row['link_id'],'contact'=>json_decode($row['payload'],false,512,JSON_THROW_ON_ERROR)];
