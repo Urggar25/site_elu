@@ -627,25 +627,47 @@ function append_activity(array &$state, array $user, string $action, string $tar
     $state['activityLog'] = array_slice($state['activityLog'], 0, 1000);
 }
 
+// Never fetch or decode an entire collection for a targeted mutation.
+function admin_entity_path(PDO $database, string $collection, string $field, string $id): ?string
+{
+    // JSON_SEARCH uses LIKE patterns. Escape all pattern characters explicitly.
+    $pattern = strtr($id, ['!' => '!!', '%' => '!%', '_' => '!_']);
+    $query = $database->prepare("SELECT JSON_UNQUOTE(JSON_SEARCH(state_json, 'one', ?, '!', ?)) FROM admin_state WHERE id = 1");
+    $query->execute([$pattern, '$.' . $collection . '[*].' . $field]);
+    $path = $query->fetchColumn();
+    $suffix = '.' . $field;
+    if (!is_string($path) || substr($path, -strlen($suffix)) !== $suffix) return null;
+    $path = substr($path, 0, -strlen($suffix));
+    if (!preg_match('/^\$\.' . preg_quote($collection, '/') . '\[\d+\]$/D', $path)) {
+        throw new RuntimeException('Chemin JSON cible invalide.');
+    }
+    $check = $database->prepare('SELECT JSON_UNQUOTE(JSON_EXTRACT(state_json, ?)) FROM admin_state WHERE id = 1');
+    $check->execute([$path . $suffix]);
+    if ($check->fetchColumn() !== $id) throw new RuntimeException('Identifiant cible ambigu.');
+    return $path;
+}
+
+function admin_entity_read(PDO $database, string $path): ?array
+{
+    $query = $database->prepare('SELECT JSON_EXTRACT(state_json, ?) FROM admin_state WHERE id = 1');
+    $query->execute([$path]);
+    $row = json_decode((string) $query->fetchColumn(), true);
+    return is_array($row) ? $row : null;
+}
+
 function write_admin_entity_updates(array $updates, array $user, string $operation, string $target, string $detail): void
 {
     $allowedCollections = ['localContacts', 'specialLetters', 'deathCases'];
     if (!$updates || count($updates) > 6) {
         json_response(['ok' => false, 'error' => 'Mise a jour ciblee invalide.'], 400);
     }
-
     ensure_admin_state_table();
     $database = db();
     $database->beginTransaction();
     try {
         $lock = $database->query('SELECT id FROM admin_state WHERE id = 1 FOR UPDATE');
-        if (!$lock->fetchColumn()) {
-            throw new RuntimeException('Etat administration introuvable.');
-        }
-
-        // Read exact IDs under the row lock: JSON_SEARCH treats underscores and
-        // percent signs as wildcards and JSON_ARRAY_INSERT can silently do nothing.
-        $collections = [];
+        if (!$lock->fetchColumn()) throw new RuntimeException('Etat administration introuvable.');
+        $lock->closeCursor();
         foreach ($updates as $update) {
             $collection = (string) ($update['collection'] ?? '');
             $id = clean_string($update['id'] ?? '', 160);
@@ -659,44 +681,41 @@ function write_admin_entity_updates(array $updates, array $user, string $operati
             if ($remove && ($collection !== 'deathCases' || !can_administer($user))) {
                 throw new InvalidArgumentException('Suppression non autorisee.');
             }
-            if (!array_key_exists($collection, $collections)) {
-                $read = $database->prepare('SELECT JSON_EXTRACT(state_json, ?) FROM admin_state WHERE id = 1');
-                $read->execute(['$.' . $collection]);
-                $raw = $read->fetchColumn();
-                $rows = json_decode((string) $raw, true);
-                if ($rows === null && ($raw === null || $raw === false || $raw === 'null')) $rows = [];
-                if (!is_array($rows) || array_values($rows) !== $rows) {
-                    throw new RuntimeException('Collection invalide : ' . $collection);
-                }
-                $collections[$collection] = $rows;
-            }
-            $rows =& $collections[$collection];
-            $index = null;
-            foreach ($rows as $i => $row) {
-                if ((string) ($row['id'] ?? '') === $lookupId) { $index = $i; break; }
-            }
-            if ($remove) {
-                if ($index !== null) array_splice($rows, $index, 1);
-            } elseif ($index !== null) {
-                if ($collection === 'deathCases' && isset($update['expectedUpdatedAt']) &&
-                    (string) ($rows[$index]['updatedAt'] ?? '') !== (string) $update['expectedUpdatedAt'] &&
-                    $rows[$index] != $value) {
+            $path = admin_entity_path($database, $collection, 'id', $lookupId);
+            if ($path === null && $lookupId !== $id) $path = admin_entity_path($database, $collection, 'id', $id);
+            if ($path !== null && $collection === 'deathCases' && isset($update['expectedUpdatedAt'])) {
+                $old = admin_entity_read($database, $path);
+                if ((string) ($old['updatedAt'] ?? '') !== (string) $update['expectedUpdatedAt'] && ($remove || $old != $value)) {
                     throw new RuntimeException('Dossier modifie par une autre session. Rechargez avant de recommencer.');
                 }
-                $rows[$index] = $value;
-            } elseif (!empty($update['insertIfMissing'])) {
-                if ($collection === 'deathCases') {
-                    foreach ($rows as $row) {
-                        if (!empty($value['deceasedId']) && ($row['deceasedId'] ?? null) === $value['deceasedId']) {
-                            throw new RuntimeException('Un dossier existe deja pour ce defunt. Rechargez la liste.');
-                        }
-                    }
+            }
+            if ($remove) {
+                if ($path !== null) {
+                    $stmt = $database->prepare('UPDATE admin_state SET state_json = JSON_REMOVE(state_json, ?), updated_at = NOW() WHERE id = 1');
+                    $stmt->execute([$path]);
                 }
-                array_unshift($rows, $value);
+                if (admin_entity_path($database, $collection, 'id', $id) !== null) throw new RuntimeException('Suppression non verifiee.');
+                continue;
+            }
+            if ($path !== null) {
+                $stmt = $database->prepare('UPDATE admin_state SET state_json = JSON_SET(state_json, ?, JSON_EXTRACT(?, "$")), updated_at = NOW() WHERE id = 1');
+                $stmt->execute([$path, admin_json_encode($value)]);
+            } elseif (!empty($update['insertIfMissing'])) {
+                if ($collection === 'deathCases' && !empty($value['deceasedId']) &&
+                    admin_entity_path($database, $collection, 'deceasedId', (string) $value['deceasedId']) !== null) {
+                    throw new RuntimeException('Un dossier existe deja pour ce defunt. Rechargez la liste.');
+                }
+                $root = '$.' . $collection;
+                // Initialise missing arrays; append at their root, not at a possibly absent index.
+                $stmt = $database->prepare('UPDATE admin_state SET state_json = JSON_SET(state_json, ?, JSON_ARRAY_APPEND(CASE WHEN JSON_TYPE(JSON_EXTRACT(state_json, ?)) = "ARRAY" THEN JSON_EXTRACT(state_json, ?) ELSE JSON_ARRAY() END, "$", JSON_EXTRACT(?, "$"))), updated_at = NOW() WHERE id = 1');
+                $stmt->execute([$root, $root, $root, admin_json_encode($value)]);
             } else {
                 throw new RuntimeException('Enregistrement cible introuvable : ' . $collection);
             }
-            unset($rows);
+            $savedPath = admin_entity_path($database, $collection, 'id', $id);
+            if ($savedPath === null || admin_entity_read($database, $savedPath) != $value) {
+                throw new RuntimeException('Verification de sauvegarde echouee : ' . $collection);
+            }
         }
         $activity = [
             'id' => bin2hex(random_bytes(12)),
@@ -707,31 +726,11 @@ function write_admin_entity_updates(array $updates, array $user, string $operati
             'detail' => clean_string($detail, 500),
             'createdAt' => gmdate('c'),
         ];
-        $assignments = [];
-        $params = [];
-        foreach ($collections as $collection => $rows) {
-            $assignments[] = "'$." . $collection . "'";
-            $assignments[] = 'JSON_EXTRACT(?, "$")';
-            $params[] = admin_json_encode($rows);
-        }
-        $assignments[] = "'$.activityLog'";
-        $assignments[] = 'JSON_ARRAY_INSERT(COALESCE(JSON_EXTRACT(state_json, "$.activityLog"), JSON_ARRAY()), "$[0]", JSON_EXTRACT(?, "$"))';
-        $params[] = admin_json_encode($activity);
-        $statement = $database->prepare('UPDATE admin_state SET state_json = JSON_SET(state_json, ' . implode(', ', $assignments) . '), updated_at = NOW() WHERE id = 1');
-        $statement->execute($params);
-        foreach ($collections as $collection => $rows) {
-            $read = $database->prepare('SELECT JSON_EXTRACT(state_json, ?) FROM admin_state WHERE id = 1');
-            $read->execute(['$.' . $collection]);
-            $stored = json_decode((string) $read->fetchColumn(), true);
-            if (!is_array($stored) || $stored != $rows) {
-                throw new RuntimeException('Verification de sauvegarde echouee : ' . $collection);
-            }
-        }
+        $stmt = $database->prepare('UPDATE admin_state SET state_json = JSON_SET(state_json, "$.activityLog", JSON_ARRAY_INSERT(COALESCE(JSON_EXTRACT(state_json, "$.activityLog"), JSON_ARRAY()), "$[0]", JSON_EXTRACT(?, "$"))), updated_at = NOW() WHERE id = 1');
+        $stmt->execute([admin_json_encode($activity)]);
         $database->commit();
     } catch (Throwable $error) {
-        if ($database->inTransaction()) {
-            $database->rollBack();
-        }
+        if ($database->inTransaction()) $database->rollBack();
         throw $error;
     }
 }
