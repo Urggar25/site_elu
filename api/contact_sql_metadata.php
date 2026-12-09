@@ -14,7 +14,7 @@ function sql_admin_metadata_table(bool $staging): string
 }
 
 /** Initialize metadata from the same exact state as the populated raw contact mirror. */
-function sql_admin_load_compact(PDO $db): array
+function sql_admin_load_compact(PDO $db, bool $reconciled = false): array
 {
     $dbName=$db->query('SELECT DATABASE()')->fetchColumn();
     if ($db->inTransaction() || !is_string($dbName) || !preg_match('/^[a-zA-Z0-9_]+_migration$/D',$dbName)) {
@@ -22,6 +22,17 @@ function sql_admin_load_compact(PDO $db): array
     }
     $db->beginTransaction();
     try {
+        // Same lock order as the catch-up and index loader.
+        if ($reconciled) {
+            require_once __DIR__.'/contact_sql_snapshot.php';
+            if (!$db->query('SELECT id FROM migration_contact_index_lock_v1 WHERE id=1 FOR UPDATE')->fetchColumn()) {
+                throw new RuntimeException('Verrou index absent.');
+            }
+            $snapshot=contact_snapshot_require_reconciled($db);
+            $indexed=$db->query('SELECT indexed_rows FROM migration_contact_index_ready_v1 WHERE id=1')->fetchColumn();
+            if ($indexed===false || (int)$indexed!==$snapshot['count']) throw new RuntimeException('Index non vérifié.');
+        }
+        $sourceTable=$reconciled ? 'migration_contacts_work_v1' : 'migration_contacts_v1';
         $lock=$db->query('SELECT id FROM admin_state WHERE id=1 FOR UPDATE');
         if (!$lock->fetchColumn()) throw new RuntimeException('Source absente.');
         $lock->closeCursor();
@@ -30,11 +41,11 @@ function sql_admin_load_compact(PDO $db): array
         }
         // Verify bytes and order, not a row count alone. Null/empty IDs are deliberately preserved.
         $proof=$db->query("SELECT COUNT(*) AS expected,
-            (SELECT COUNT(*) FROM migration_contacts_v1) AS copied,
+            (SELECT COUNT(*) FROM {$sourceTable}) AS copied,
             COALESCE(SUM(m.ordinal IS NULL OR BINARY m.payload<>BINARY j.payload),0) AS mismatches
             FROM admin_state a CROSS JOIN JSON_TABLE(a.state_json,'$.localContacts[*]' COLUMNS (
                 ordinal FOR ORDINALITY, payload JSON PATH '$' ERROR ON EMPTY ERROR ON ERROR
-            )) j LEFT JOIN migration_contacts_v1 m ON m.ordinal=j.ordinal WHERE a.id=1")->fetch(PDO::FETCH_ASSOC);
+            )) j LEFT JOIN {$sourceTable} m ON m.ordinal=j.ordinal WHERE a.id=1")->fetch(PDO::FETCH_ASSOC);
         $source=$db->query("SELECT JSON_TYPE(JSON_EXTRACT(state_json,'$.localContacts')) AS type,
                 JSON_LENGTH(state_json,'$.localContacts') AS expected
             FROM admin_state WHERE id=1")->fetch(PDO::FETCH_ASSOC);
