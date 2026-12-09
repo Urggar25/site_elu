@@ -141,3 +141,37 @@ function sqlScreenKeywordChoices() {
 function sqlScreenSectionAllowed(section) {
   return ["contacts","contact-io"].includes(section);
 }
+
+async function sqlScreenExport(format) {
+  if(sqlContactScreen.busy||!["csv","json"].includes(format))return;
+  const scope=document.querySelector("input[name=contactExportScope]:checked")?.value||"all";
+  let filters={includeDeceased:true,keywordIds:[],keywordExcludeIds:[],rules:[]};
+  if(scope==="filtered"||(scope==="selected"&&isAllFilteredContactSelectionActive(contactSearchFilters())))filters=sqlScreenFilterPayload(contactSearchFilters());
+  else if(scope==="selected"){
+    if(!selectedContactIds.size){showToast("Sélection vide.");return;}
+    filters.selectedOrdinals=[...selectedContactIds].map(id=>{
+      if(!/^sql-row:\d+$/.test(id))throw new Error("Sélection SQL invalide.");
+      return id.slice(8);
+    });
+  }
+  sqlContactScreen.busy=true;
+  const buttons=[...document.querySelectorAll("[data-contact-export]")];
+  buttons.forEach(b=>b.disabled=true);
+  try{
+    const response=await fetch(API_BASE+"/admin.php?action=sql-screen",{method:"POST",credentials:"include",
+      headers:{"Content-Type":"application/json","X-Contact-Screen-Token":sqlContactScreen.csrf},
+      body:JSON.stringify({action:"export",format,filters,headers:contactFields().map(f=>f.id)})});
+    if(response.status===401){expireCurrentSession();throw new Error("Session expirée.");}
+    if(!response.ok||!response.headers.get("Content-Disposition")?.includes("attachment")){
+      const data=await response.json().catch(()=>({}));throw new Error(data.error||"Export SQL indisponible.");
+    }
+    const blob=await response.blob();
+    const length=response.headers.get("Content-Length");
+    if(length&&blob.size!==Number(length))throw new Error("Export incomplet.");
+    const url=URL.createObjectURL(blob),link=document.createElement("a");
+    link.href=url;link.download="contacts-locaux."+format;document.body.append(link);link.click();link.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+    showToast((response.headers.get("X-Contact-Count")||"")+" contacts exportés.");
+  }catch(error){showToast(error.message);}
+  finally{sqlContactScreen.busy=false;buttons.forEach(b=>b.disabled=false);}
+}
