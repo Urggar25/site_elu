@@ -662,16 +662,19 @@ function admin_entity_read(PDO $database, string $path): ?array
     return is_array($row) ? $row : null;
 }
 
-function write_admin_entity_updates(array $updates, array $user, string $operation, string $target, string $detail): void
+function write_admin_entity_updates(array $updates, array $user, string $operation, string $target, string $detail, bool $sqlDeath = false): void
 {
     $allowedCollections = ['localContacts', 'specialLetters', 'deathCases', 'permanenceRequests'];
     if (!$updates || count($updates) > 6) {
         json_response(['ok' => false, 'error' => 'Mise a jour ciblee invalide.'], 400);
     }
-    ensure_admin_state_table();
+    if (!$sqlDeath) ensure_admin_state_table();
     $database = db();
     $database->beginTransaction();
     try {
+        // Same lock order as lifecycle operations: index singleton, metadata, then contact.
+        if ($sqlDeath) contact_sql_admin_lock($database);
+        $deathCaseForContact = null;
         $lock = $database->query('SELECT id FROM admin_state WHERE id = 1 FOR UPDATE');
         if (!$lock->fetchColumn()) throw new RuntimeException('Etat administration introuvable.');
         $lock->closeCursor();
@@ -688,8 +691,32 @@ function write_admin_entity_updates(array $updates, array $user, string $operati
             if ($remove && ($collection !== 'deathCases' || !can_administer($user))) {
                 throw new InvalidArgumentException('Suppression non autorisee.');
             }
+            if ($sqlDeath && $collection === 'localContacts') {
+                if ($deathCaseForContact === null) throw new InvalidArgumentException('Dossier associé requis.');
+                contact_sql_admin_apply_death($database, $id, $deathCaseForContact, $value);
+                continue;
+            }
             $path = admin_entity_path($database, $collection, 'id', $lookupId);
             if ($path === null && $lookupId !== $id) $path = admin_entity_path($database, $collection, 'id', $id);
+            if ($sqlDeath && $collection === 'deathCases') {
+                $old = $path !== null ? admin_entity_read($database, $path) : null;
+                if ($path !== null && !is_string($update['expectedUpdatedAt'] ?? null)) {
+                    throw new ContactSqlRevisionConflict('Version du dossier requise.');
+                }
+                if ($path === null && ($remove || empty($update['insertIfMissing']) || isset($update['expectedUpdatedAt']))) {
+                    throw new ContactSqlRevisionConflict('Dossier modifié ou absent.');
+                }
+                if ($old !== null && (string) ($old['updatedAt'] ?? '') !== $update['expectedUpdatedAt']) {
+                    throw new ContactSqlRevisionConflict('Dossier modifié par une autre session.');
+                }
+                if (!$remove) {
+                    if (count($updates)===1 && ($old===null || ($old['deathDate'] ?? '')!==($value['deathDate'] ?? ''))) {
+                        throw new InvalidArgumentException('La fiche du défunt doit accompagner cette modification.');
+                    }
+                    contact_sql_admin_death_refs($database, $value, $old === null ? null : ($old['deceasedId'] ?? ''), $old === null);
+                    $deathCaseForContact = $value;
+                }
+            }
             if ($path !== null && $collection === 'deathCases' && isset($update['expectedUpdatedAt'])) {
                 $old = admin_entity_read($database, $path);
                 if ((string) ($old['updatedAt'] ?? '') !== (string) $update['expectedUpdatedAt'] && ($remove || $old != $value)) {
@@ -987,6 +1014,44 @@ function delete_admin_contacts_by_ids(array $submittedIds, array $user): array
     } catch (Throwable $error) {
         if ($database->inTransaction()) $database->rollBack();
         throw $error;
+    }
+}
+
+// Opt-in replay of the current death-case POST contract against a restored copy.
+if (($_GET['action'] ?? '') === 'sql-death-entity-rehearsal') {
+    if (!defined('SITE_SQL_DEATH_ENTITY_REHEARSAL') || SITE_SQL_DEATH_ENTITY_REHEARSAL !== true
+        || !defined('DB_NAME') || !preg_match('/^[a-zA-Z0-9_]+_migration$/D', DB_NAME)) {
+        http_response_code(404);
+        exit;
+    }
+    require_once __DIR__ . '/contact_sql_workbench_guard.php';
+    require_once __DIR__ . '/contact_sql_admin_bridge.php';
+    contact_workbench_require_admin();
+    if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+        header('Allow: POST');
+        json_response(['ok'=>false,'error'=>'Méthode non autorisée.'],405);
+    }
+    if (!contact_workbench_token_matches($_SESSION['contact_workbench_csrf'] ?? null, $_SERVER['HTTP_X_CONTACT_WORKBENCH_TOKEN'] ?? null)) {
+        json_response(['ok'=>false,'error'=>'Jeton de session invalide.'],403);
+    }
+    $actor=clean_string($_SESSION['user_id'],64);
+    session_write_close();
+    try {
+        $raw=file_get_contents('php://input',false,null,0,524289);
+        if ($raw===false || strlen($raw)>524288) json_response(['ok'=>false,'error'=>'Requête trop volumineuse.'],413);
+        $data=json_decode($raw,true,32,JSON_THROW_ON_ERROR);
+        if (!is_array($data['entityUpdates'] ?? null)) throw new InvalidArgumentException('Lot dossier décès invalide.');
+        contact_sql_death_batch($data['entityUpdates']);
+        write_admin_entity_updates($data['entityUpdates'], ['id'=>$actor,'login'=>'Compte de test','role'=>'admin'],
+            clean_string($data['operation'] ?? 'mise a jour',80), 'dossier deces', clean_string($data['detail'] ?? '',500), true);
+        $version=(string)db()->query('SELECT UNIX_TIMESTAMP(updated_at) FROM admin_state WHERE id=1')->fetchColumn();
+        json_response(['ok'=>true,'verified'=>true,'partial'=>true,'version'=>$version]);
+    } catch (ContactSqlRevisionConflict | ContactSqlProtected $error) {
+        json_response(['ok'=>false,'error'=>$error->getMessage()],409);
+    } catch (InvalidArgumentException | JsonException $error) {
+        json_response(['ok'=>false,'error'=>'Lot dossier décès invalide.'],400);
+    } catch (Throwable $error) {
+        json_response(['ok'=>false,'error'=>'Sauvegarde SQL de test indisponible.'],503);
     }
 }
 

@@ -222,3 +222,21 @@ avec le même rôle et jeton que l'atelier. Aucune action historique n'est redir
 Cette étape ne remplace ni les imports, ni les dossiers métier, ni le site
 administratif normal. Les identifiants de test ne doivent pas être recopiés en
 production.
+
+### Rejouer une sauvegarde de dossier décès sur copie
+`POST api/admin.php?action=sql-death-entity-rehearsal` (drapeau privé
+`SITE_SQL_DEATH_ENTITY_REHEARSAL === true`, base `*_migration`, administrateur
+et jeton de session du banc d'essai) accepte le format `entityUpdates` de
+l'écran existant, dossier en premier et fiche du défunt ensuite si sa date
+change ou si le dossier est créé. L'écran public ne sélectionne pas encore
+cette route. Relancer `rehearse_workbench_http.sh` pour couvrir ce chemin.
+
+Le serveur conserve les champs de la fiche SQL que ne possède pas le dossier,
+résout les références par alias sans choisir au hasard, et vérifie la version
+du dossier avant toute édition. Dossier, fiche, index « décès » et journal sont
+validés ensemble. En cas d'échec rien ne doit être enregistré. Le chemin ne
+charge pas la liste des contacts dans PHP et ne la modifie pas dans le JSON.
+Il met encore à jour dans MariaDB les métadonnées contenues dans le gros JSON :
+séparer ces métadonnées reste indispensable avant la bascule. Ne pas utiliser
+ce chemin avec des écrans ouverts sur l'ancien stockage ; pas de double
+écriture ni de réconciliation automatique. Aucun courrier n'est envoyé.

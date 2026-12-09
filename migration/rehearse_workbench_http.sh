@@ -34,8 +34,8 @@ CREATE DATABASE synthetic_migration CHARACTER SET utf8mb4;
 USE synthetic_migration;
 CREATE TABLE users (id INT PRIMARY KEY, role VARCHAR(30) NOT NULL);
 INSERT INTO users VALUES (1,'admin'),(2,'moderator');
-CREATE TABLE admin_state (id INT PRIMARY KEY,state_json LONGTEXT NOT NULL) ENGINE=InnoDB;
-INSERT INTO admin_state VALUES (1,'{"localContacts":[
+CREATE TABLE admin_state (id INT PRIMARY KEY,state_json LONGTEXT NOT NULL,updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP) ENGINE=InnoDB;
+INSERT INTO admin_state (id,state_json) VALUES (1,'{"localContacts":[
 {"id":"SYNTH_A","firstName":"Élo","lastName":"FICTIF","city":"Lure","phone":"00123","custom":{"kept":[]},"keywords":["Éducation","sport"]},
 {"id":"SYNTH_B","firstName":"Zoé","city":"Lure","tags":[{"label":"Education"}]},
 {"id":"SYNTH_DEAD","city":"Lure","keywords":["décès","sport"]},
@@ -73,19 +73,20 @@ CREATE USER 'rehearsal_cli'@'127.0.0.1' IDENTIFIED BY '$dbauth';
 GRANT SELECT ON synthetic_migration.users TO 'rehearsal_cli'@'127.0.0.1';
 GRANT SELECT, INSERT, UPDATE ON synthetic_migration.migration_contacts_work_v1 TO 'rehearsal_cli'@'127.0.0.1';
 GRANT INSERT ON synthetic_migration.migration_contacts_journal_v1 TO 'rehearsal_cli'@'127.0.0.1';
-GRANT SELECT, INSERT ON synthetic_migration.migration_contact_search_v1 TO 'rehearsal_cli'@'127.0.0.1';
-GRANT SELECT ON synthetic_migration.migration_contact_keyword_v1 TO 'rehearsal_cli'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE ON synthetic_migration.migration_contact_search_v1 TO 'rehearsal_cli'@'127.0.0.1';
+GRANT SELECT, INSERT, DELETE ON synthetic_migration.migration_contact_keyword_v1 TO 'rehearsal_cli'@'127.0.0.1';
 GRANT SELECT ON synthetic_migration.migration_contact_index_ready_v1 TO 'rehearsal_cli'@'127.0.0.1';
 GRANT SELECT, INSERT ON synthetic_migration.migration_contact_alias_v1 TO 'rehearsal_cli'@'127.0.0.1';
 GRANT SELECT, INSERT ON synthetic_migration.migration_contact_lifecycle_v1 TO 'rehearsal_cli'@'127.0.0.1';
 GRANT SELECT ON synthetic_migration.migration_contact_index_lock_v1 TO 'rehearsal_cli'@'127.0.0.1';
-GRANT SELECT ON synthetic_migration.admin_state TO 'rehearsal_cli'@'127.0.0.1';
+GRANT SELECT, UPDATE ON synthetic_migration.admin_state TO 'rehearsal_cli'@'127.0.0.1';
 SQL
 cat >"$work/site/api/db.php" <<PHP
 <?php
 define('SITE_SQL_CONTACT_WORKBENCH', true);
 define('SITE_SQL_CONTACT_FILTERS', true);
 define('SITE_SQL_CONTACT_LIFECYCLE', true);
+define('SITE_SQL_DEATH_ENTITY_REHEARSAL', true);
 define('SITE_SESSION_NAME', 'rehearsal_contacts');
 define('DB_NAME', 'synthetic_migration');
 define('DB_HOST', '127.0.0.1');
@@ -170,6 +171,23 @@ create='{"action":"create","receipt":"00000000000000000000000000000001","firstNa
 [[ $(compat_post '{"action":"search-select","city":"Vesoul","limit":200}' retirement-search.json) == 200 ]]
 
 
+deathurl="$web/admin.php?action=sql-death-entity-rehearsal"
+death_post() {
+  http -b "$admin" -H "X-Contact-Workbench-Token: $token" -H 'Content-Type: application/json' --data "$1" -o "$work/$2" "$deathurl"
+}
+[[ $(http -o "$work/death-no-session" "$deathurl") == 401 ]]
+[[ $(http -b "$admin" -o "$work/death-no-token" --data '{}' "$deathurl") == 403 ]]
+death='{"operation":"creation","entityUpdates":[{"collection":"deathCases","id":"D2","insertIfMissing":true,"value":{"id":"D2","deceasedId":"SYNTH_A","deathDate":"2026-01-02","updatedAt":"2026-01-10T00:00:00.000Z","relatives":[{"contactId":"SYNTH_OTHER"}]}},{"collection":"localContacts","id":"SYNTH_A","value":{"id":"SYNTH_A","phone":"STALE_SHOULD_NOT_COPY","deathDateApprox":"2026-01-02"}}]}'
+[[ $(death_post "${death/01-02/01-99}" death-rollback.json) == 400 ]]
+[[ $(death_post "$death" death-created.json) == 200 ]] || { cat "$work/death-created.json"; exit 11; }
+[[ $(death_post "${death//D2/D3}" death-duplicate.json) == 409 ]]
+stale='{"entityUpdates":[{"collection":"deathCases","id":"D2","expectedUpdatedAt":"old","value":{"id":"D2","deceasedId":"SYNTH_A","deathDate":"2026-01-02","updatedAt":"2026-01-10T00:00:00.001Z","relatives":[]}}]}'
+[[ $(death_post "$stale" death-stale.json) == 409 ]]
+[[ $(death_post "${stale/old/2026-01-10T00:00:00.000Z}" death-relative.json) == 200 ]]
+[[ $(compat_post '{"action":"by-ordinal","ordinal":"1"}' death-row.json) == 200 ]]
+[[ $(compat_post '{"action":"search-select","city":"Lure","keywordIds":["deces"],"includeDeceased":true}' death-filter.json) == 200 ]]
+
+
 "${client[@]}" --batch --skip-column-names synthetic_migration -e "
 SELECT COUNT(*) FROM migration_contacts_journal_v1;
 SELECT revision FROM migration_contacts_work_v1 WHERE ordinal=2;
@@ -178,6 +196,8 @@ SELECT COUNT(*) FROM migration_contact_lifecycle_v1;
 SELECT COUNT(*) FROM migration_contacts_v1;
 SELECT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.phone')) FROM migration_contacts_v1 WHERE ordinal=1;
 SELECT JSON_UNQUOTE(JSON_EXTRACT(state_json,'$.localContacts[0].phone')) FROM admin_state WHERE id=1;
+SELECT JSON_LENGTH(JSON_EXTRACT(state_json,'$.deathCases')) FROM admin_state WHERE id=1;
+SELECT JSON_LENGTH(JSON_EXTRACT(state_json,'$.deathCases[1].relatives')) FROM admin_state WHERE id=1;
 " >"$work/preservation.txt"
 python3 - "$work" <<'PY'
 import json
@@ -205,6 +225,11 @@ assert read("renamed-row")["record"]["contact"]["firstName"]=="Anna"
 assert "référencée" in read("linked-refused")["error"]
 assert "ambiguë" in read("ambiguous-refused")["error"]
 assert "9" not in read("retirement-search")["ordinals"]
-assert (w/"preservation.txt").read_text().splitlines()==["4","2","1:3","3","8","00123","00123"]
-print("HTTP rehearsal OK: default-off, session/role/CSRF, paging, save/two-writer conflict/re-read, create, idempotency, stable rename, protected soft retirement, raw mirror and source untouched.")
+assert (w/"preservation.txt").read_text().splitlines()==["5","2","1:3","3","8","00123","00123","2","0"]
+death_contact=read("death-row")["record"]["contact"]
+assert death_contact["phone"]=="00097" and death_contact["custom"]=={"kept":[]}
+assert death_contact["deathDateApprox"]=="2026-01-02" and death_contact["keywords"]==death_contact["tags"]==["décès"]
+assert read("death-filter")["ordinals"]==["1","3"]
+assert read("death-created")["verified"] and read("death-relative")["verified"]
+print("HTTP rehearsal OK: death-case create/edit, stale guard, reference and date validation, atomic rollback, SQL index and untouched legacy contacts; default-off, session/role/CSRF, paging, save/two-writer conflict/re-read, create, idempotency, stable rename, protected soft retirement, raw mirror and source untouched.")
 PY
