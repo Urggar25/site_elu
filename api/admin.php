@@ -1271,10 +1271,20 @@ if ((defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true) || 
             json_response(['ok'=>true]+$result);
         }
         if (($input['action'] ?? '')==='page') {
+            $pageStart=hrtime(true);
             $database->beginTransaction();
-            $meta=contact_screen_state($database);
-            $result=contact_screen_page($database,$input['filters'] ?? [],$meta['state']);
+            $filters=$input['filters'] ?? [];
+            // Simple searches need only field definitions, not the entire administrative document.
+            if (is_array($filters) && !isset($filters['savedListId']) && ($filters['activityKind']??'')==='') {
+                $m=$database->query("SELECT JSON_EXTRACT(state_json,'$.contactFields') AS fields,JSON_EXTRACT(state_json,'$.deletedContactFields') AS deleted,CAST(UNIX_TIMESTAMP(updated_at) AS CHAR) AS version FROM migration_admin_metadata_v1 WHERE id=1")->fetch(PDO::FETCH_ASSOC);
+                if (!$m) throw new ContactSqlProtected('Métadonnées indisponibles.');
+                $meta=['state'=>['contactFields'=>json_decode($m['fields']??'[]',true,512,JSON_THROW_ON_ERROR)??[],'deletedContactFields'=>json_decode($m['deleted']??'[]',true,512,JSON_THROW_ON_ERROR)??[]],'version'=>$m['version']];
+            } else $meta=contact_screen_state($database);
+            $metaDone=hrtime(true);
+            $result=contact_screen_page($database,$filters,$meta['state']);
             $database->commit();
+            $result['performance']['metadataMs']=round(($metaDone-$pageStart)/1000000,2);
+            $result['performance']['endpointMs']=round((hrtime(true)-$pageStart)/1000000,2);
             json_response(['ok'=>true,'storage'=>'sql-screen','version'=>$meta['version']]+$result);
         }
         if (($input['action'] ?? '')==='export') {

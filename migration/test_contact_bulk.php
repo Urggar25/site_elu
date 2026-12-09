@@ -142,7 +142,43 @@ foreach (explode(';',preg_replace('/^--[^\\r\\n]*$/m','',file_get_contents(__DIR
 $newPage=contact_screen_page($db,$searchFilters,$searchMeta);
 bulk_assert($newPage['performance']['projection']===true,'Projection active');
 unset($oldPage['performance'],$newPage['performance']);
-bulk_assert($oldPage===$newPage,'Parité recherche projetée');
+bulk_assert(json_encode($oldPage,JSON_THROW_ON_ERROR)===json_encode($newPage,JSON_THROW_ON_ERROR),'Parité recherche projetée');
+$cases=[
+    [],['includeDeceased'=>true],['rules'=>[['field'=>'firstName','value'=>'helene']]],
+    ['rules'=>[['field'=>'firstName','op'=>'not_contains','value'=>'jean']]],
+    ['rules'=>[['field'=>'lastName','op'=>'starts_with','value'=>'pet']]],
+    ['rules'=>[['field'=>'city','value'=>'lure']]],
+    ['rules'=>[['field'=>'city','op'=>'not_equals','value'=>'lure']]],
+    ['rules'=>[['field'=>'firstName','value'=>'jean'],['field'=>'city','value'=>'vesoul']],'fieldJoinMode'=>'OR'],
+    ['keywordIds'=>['sport']],['sortBy'=>'lastName','sortOrder'=>'desc'],['page'=>2,'perPage'=>2],
+    ['savedListId'=>'L1','includeDeceased'=>true],['q'=>'jean']
+];
+$beforeFast=[];
+foreach ($cases as $filters) {
+    $p=contact_screen_page($db,$filters,$searchMeta);unset($p['performance']);
+    $beforeFast[]=json_encode($p,JSON_THROW_ON_ERROR);
+}
+foreach (explode(';',preg_replace('/^--[^\\r\\n]*$/m','',file_get_contents(__DIR__.'/contact_search_lightweight.sql'))) as $statement) {
+    if (trim($statement)==='') continue;
+    $q=$db->query($statement); if ($q->columnCount()) $q->fetchAll(); $q->closeCursor();
+}
+bulk_assert(contact_screen_light_ready($db),'Projection légère activée');
+foreach ($cases as $i=>$filters) {
+    $p=contact_screen_page($db,$filters,$searchMeta);
+    bulk_assert($p['performance']['lightweight']===contact_screen_light_eligible($filters,$searchMeta),'Choix du moteur '.$i);
+    unset($p['performance']);
+    bulk_assert($beforeFast[$i]===json_encode($p,JSON_THROW_ON_ERROR),'Parité moteur léger '.$i);
+}
+$db->beginTransaction();
+$db->exec("UPDATE migration_contacts_work_v1 SET payload=JSON_SET(payload,'$.firstName','Anne-Marie') WHERE ordinal=1");
+$p=contact_screen_page($db,['rules'=>[['field'=>'firstName','value'=>'marie']]],$searchMeta);
+bulk_assert($p['total']===1 && $p['rows'][0]['ordinal']==='1','Prénom composé et synchronisation');
+$db->exec('UPDATE migration_contacts_work_v1 SET retired=1 WHERE ordinal=1');
+bulk_assert(contact_screen_page($db,['rules'=>[['field'=>'firstName','value'=>'marie']]],$searchMeta)['total']===0,'Retrait synchronisé');
+$db->rollBack();
+bulk_assert(contact_screen_page($db,['rules'=>[['field'=>'firstName','value'=>'jean']]],$searchMeta)['total']===1,'Rollback de la projection');
+echo "Contact SQL lightweight search parity OK\n";
+
 
 
 $admin = ['id' => 1, 'role' => 'admin', 'login' => 'admin', 'first_name' => 'Fictif', 'last_name' => 'ADMIN'];
