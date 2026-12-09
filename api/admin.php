@@ -1148,6 +1148,54 @@ if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true) {
             json_response(['ok'=>true,'storage'=>'sql-screen','state'=>$meta['state'],'version'=>$meta['version'],'csrf'=>$token,'keywords'=>$keywords,
                 'permissions'=>['moderate'=>true,'publish'=>can_collaborate($actor),'admin'=>can_administer($actor)]]);
         }
+        if ($method==='POST' && in_array($route,['import-contacts','import-contacts-json'],true)) {
+            if (!is_string($_SERVER['HTTP_X_CONTACT_SCREEN_TOKEN'] ?? null)||!hash_equals($token,$_SERVER['HTTP_X_CONTACT_SCREEN_TOKEN'])) json_response(['ok'=>false,'error'=>'Jeton de session invalide.'],403);
+            $file=$_FILES['file'] ?? [];
+            if (empty($file['tmp_name'])||!is_uploaded_file($file['tmp_name'])||($file['size'] ?? 0)>8388608) json_response(['ok'=>false,'error'=>'Fichier absent ou supérieur à 8 Mio.'],400);
+            $meta=contact_screen_state($database);
+            $rows=[];
+            if ($route==='import-contacts-json') {
+                $parsed=json_decode(file_get_contents($file['tmp_name']),true,64,JSON_THROW_ON_ERROR);
+                $rows=$parsed['localContacts'] ?? $parsed;
+                if (!is_array($rows)||!array_is_list($rows)) throw new InvalidArgumentException('Liste JSON invalide.');
+            } else {
+                $mapping=json_decode((string)($_POST['mapping'] ?? '[]'),true,8,JSON_THROW_ON_ERROR);
+                if (!is_array($mapping)||!array_is_list($mapping)||count($mapping)>150) throw new InvalidArgumentException('Mapping invalide.');
+                $fields=contact_screen_fields($meta['state'])+['id'=>'text'];
+                $handle=fopen($file['tmp_name'],'rb');
+                if (!$handle) throw new InvalidArgumentException('CSV illisible.');
+                try {
+                    $header=fgetcsv($handle,0,';','"','');
+                    $delimiter=';';
+                    if (is_array($header)&&count($header)===1&&str_contains((string)$header[0],',')) {
+                        rewind($handle);$header=fgetcsv($handle,0,',','"','');$delimiter=',';
+                    }
+                    if (!$header||count($mapping)!==count($header)) throw new InvalidArgumentException('Mapping incompatible.');
+                    foreach ($mapping as $field) if (!is_string($field)||($field!==''&&!isset($fields[$field]))) throw new InvalidArgumentException('Colonne invalide.');
+                    while (($row=fgetcsv($handle,0,$delimiter,'"',''))!==false) {
+                        $record=[];
+                        foreach ($mapping as $index=>$field) {
+                            if ($field==='') continue;
+                            $v=contact_import_clean_text((string)($row[$index] ?? ''));
+                            if ($v==='') continue;
+                            $type=$fields[$field];
+                            if ($field==='keywords'||$type==='multilist') $v=array_values(array_filter(array_map('trim',preg_split('/[,;]/',$v)?:[]),'strlen'));
+                            elseif ($type==='boolean') $v=in_array(strtolower($v),['1','oui','yes','true','vrai','x'],true);
+                            elseif ($type==='number') {
+                                $n=str_replace(',','.',$v);
+                                if (!is_numeric($n)) throw new InvalidArgumentException('Nombre invalide.');
+                                $v=$n+0;
+                            }
+                            $record[$field]=$v;
+                        }
+                        if ($record) $rows[]=$record;
+                        if (count($rows)>5000) throw new InvalidArgumentException('Lot trop volumineux.');
+                    }
+                } finally {fclose($handle);}
+            }
+            $result=contact_screen_import($database,$rows,$actor);
+            json_response(['ok'=>true]+$result);
+        }
         if ($method!=='POST' || $route!=='sql-screen') json_response(['ok'=>false,'error'=>'Cette action historique est désactivée pendant la recette SQL.'],409);
         if (!is_string($_SERVER['HTTP_X_CONTACT_SCREEN_TOKEN'] ?? null)||!hash_equals($token,$_SERVER['HTTP_X_CONTACT_SCREEN_TOKEN'])) json_response(['ok'=>false,'error'=>'Jeton de session invalide.'],403);
         if (strtolower(trim(explode(';',$_SERVER['CONTENT_TYPE'] ?? '')[0]))!=='application/json') json_response(['ok'=>false,'error'=>'Type invalide.'],415);
