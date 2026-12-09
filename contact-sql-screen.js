@@ -146,7 +146,7 @@ function sqlScreenKeywordChoices() {
   return [...choices.values()].sort((a,b)=>a.label.localeCompare(b.label,"fr",{sensitivity:"base"}));
 }
 function sqlScreenSectionAllowed(section) {
-  return ["contacts","contact-io","death","documents","mail-templates","mobile-menu","parliament","activity","users","calendar","campaign-events","permanence","team","saved-contact-searches","mail-campaigns"].includes(section);
+  return ["contacts","contact-io","death","documents","mail-templates","mobile-menu","parliament","activity","users","calendar","campaign-events","permanence","team","saved-contact-searches","mail-campaigns","institutions","institution-migration","adjoint"].includes(section);
 }
 
 async function sqlScreenExport(format) {
@@ -512,4 +512,31 @@ async function sqlScreenExcelIndex(rows,mapping,mode,scope,listId,progress) {
     });
   }
   return {index,globalIndex,scopeCount,contacts};
+}
+/** Contact returned by an institution action, with what a write needs. */
+function sqlInstitutionContact(row) {
+  return {...row.contact,_sql:{ordinal:String(row.ordinal),revision:String(row.revision),linkable:row.linkable===true}};
+}
+const sqlInstitutionPatchFields=["keywords","category","mandates","entityType","institutionId"];
+/**
+ * One user action of the institution screens: contact patches computed against the records the
+ * screen read (at their revision), creations, and institution items with their previous updatedAt.
+ */
+async function sqlInstitutionApply(kind,originals,changed,created,institutions,detail) {
+  const updates=[];
+  for(const next of changed){
+    const before=originals.get(next.id);
+    if(!before?._sql)throw new Error("Fiche introuvable : rechargez la page.");
+    const patch={};
+    sqlInstitutionPatchFields.forEach(key=>{
+      if(next[key]!==undefined&&JSON.stringify(next[key])!==JSON.stringify(before[key]??null))patch[key]=next[key];
+    });
+    if(Object.keys(patch).length)updates.push({ordinal:before._sql.ordinal,revision:before._sql.revision,patch});
+  }
+  const skipped=new Set(["id","createdAt","updatedAt","comments","tags","_sql"]);
+  const creates=created.map(contact=>({ref:String(contact.id),fields:Object.fromEntries(Object.entries(contact).filter(([key,value])=>!skipped.has(key)&&value!==undefined))}));
+  if(!updates.length&&!creates.length&&!institutions.length)return {updated:0,created:0};
+  const data=await sqlScreenBulk({action:"inst-apply",kind,updates,creates,institutions,detail:String(detail||"").slice(0,300)});
+  await sqlScreenAfterBulk();
+  return data;
 }

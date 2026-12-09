@@ -8,6 +8,8 @@ on:
       - 'contact-sql-screen.js'
       - 'bulk-contact-update.js'
       - 'contact-encoding-repair.js'
+      - 'institutions.js'
+      - 'adjoint-import.js'
       - 'migration/**'
       - '.github/workflows/contact-sql-screen.yml'
   pull_request:
@@ -17,6 +19,8 @@ on:
       - 'contact-sql-screen.js'
       - 'bulk-contact-update.js'
       - 'contact-encoding-repair.js'
+      - 'institutions.js'
+      - 'adjoint-import.js'
       - 'migration/**'
       - '.github/workflows/contact-sql-screen.yml'
 permissions:
@@ -34,6 +38,8 @@ jobs:
           node --check contact-sql-screen.js
           node --check bulk-contact-update.js
           node --check contact-encoding-repair.js
+          node --check institutions.js
+          node --check adjoint-import.js
       - name: Contact SQL contract tests
         run: |
           php migration/test_contact_screen_plan.php

@@ -352,8 +352,8 @@ membres pour une liste, 500 corrections d'encodage par requête.
 remplace l'index construit dans le navigateur. La clé d'identité est celle de
 `bulk-contact-update.js` (nom, nom d'usage ou de naissance + premier prénom +
 commune ou date de naissance) ; la CI compare les clés PHP à celles du JavaScript.
-Les tables dérivées `migration_contact_identity_v1` et
-`migration_contact_identity_state_v1` sont créées au premier usage et
+Les tables dérivées `migration_contact_identity_v2` et
+`migration_contact_identity_state_v2` sont créées au premier usage et
 reconstructibles : chaque entrée garde la révision dont elle provient, toute
 entrée absente ou périmée est recalculée sous le verrou d'index avant une
 recherche ou une écriture. La première prévisualisation construit l'index par pas
@@ -386,3 +386,22 @@ et de 1 000 par jour et par compte, modèles et variables `{{prenom}}`, `{{nom}}
 `{{commune}}`, historique. Les personnes décédées sont exclues.
 Sur une base `*_migration`, tout envoi est simulé (statut `simulated`, aucun appel
 au prestataire), y compris sans clé Brevo.
+
+## Institutions en mode SQL
+
+`api/contact_sql_institutions.php` (actions `inst-*`) raccorde l'annuaire des
+mairies, le changement de maire, la création et la modification d'une mairie, la
+réorganisation des fiches institutionnelles et l'import des maires et adjoints.
+L'index dérivé (tables `migration_contact_identity_v2`) porte aussi les clés de
+commune, d'homonymie dans la commune, de nom d'élu et de lien vers une
+institution : l'annuaire ne lit que la commune et les fiches liées, l'import ne
+lit que les maires actuels et les personnes nommées dans le fichier, la
+réorganisation parcourt la base par lots de 2 000 côté serveur.
+Chaque action est une transaction : fiches à leur révision, créations (même
+règle d'identifiant que le navigateur, suffixe `_2`, `_3`…), mairies remplacées
+seulement si leur `updatedAt` n'a pas changé. Une référence de contact doit être
+un identifiant historique unique ; une référence absente ou ambiguë annule
+l'action. Une fiche ne devient institution que par la réorganisation
+(administrateur) et sort alors des personnes (`institution=1`). Pas de
+sauvegarde JSON complète en mode SQL : chaque fiche est journalisée avant
+écriture.

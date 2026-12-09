@@ -8,7 +8,9 @@ require_once __DIR__.'/contact_sql_bulk.php';
  *
  * Matching reuses the identity key of bulk-contact-update.js (bulkKey / bulkContactKey):
  * [normalized name, normalized first given name, normalized city | birth date], computed for
- * lastName, usageName and birthName. A derived index stores SHA-256("mode|key") per contact with
+ * lastName, usageName and birthName. The same derived index also carries the commune keys of
+ * institutions.js / adjoint-import.js and the institution links, so the institution screens
+ * never need the whole base either. It stores SHA-256("mode|key") per contact with
  * the revision it was computed from. Any missing or stale entry is recomputed under the index lock
  * before a lookup or a write, so the index can never hide an existing contact.
  *
@@ -23,12 +25,12 @@ const CONTACT_EXCEL_APPLY = 250;
 // JavaScript \s (String.prototype.trim and /\s/), spelled out so PCRE matches the same set.
 const CONTACT_EXCEL_WS = '\t\n\x{0B}\f\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}';
 const CONTACT_EXCEL_SCHEMA = [
-    'CREATE TABLE IF NOT EXISTS migration_contact_identity_state_v1 (
+    'CREATE TABLE IF NOT EXISTS migration_contact_identity_state_v2 (
         ordinal BIGINT UNSIGNED NOT NULL PRIMARY KEY,
         revision BIGINT UNSIGNED NOT NULL,
         FOREIGN KEY (ordinal) REFERENCES migration_contacts_work_v1(ordinal)
     ) ENGINE=InnoDB',
-    'CREATE TABLE IF NOT EXISTS migration_contact_identity_v1 (
+    'CREATE TABLE IF NOT EXISTS migration_contact_identity_v2 (
         key_hash BINARY(32) NOT NULL,
         ordinal BIGINT UNSIGNED NOT NULL,
         PRIMARY KEY (key_hash, ordinal),
@@ -143,14 +145,59 @@ function contact_excel_lock(PDO $db): void
 
 function contact_excel_stale(PDO $db): int
 {
-    return (int)$db->query('SELECT COUNT(*) FROM migration_contacts_work_v1 c LEFT JOIN migration_contact_identity_state_v1 st ON st.ordinal=c.ordinal
+    return (int)$db->query('SELECT COUNT(*) FROM migration_contacts_work_v1 c LEFT JOIN migration_contact_identity_state_v2 st ON st.ordinal=c.ordinal
         WHERE st.ordinal IS NULL OR st.revision<>c.revision')->fetchColumn();
+}
+
+/** cleanTown (institutions.js) and communeKey (adjoint-import.js): commune names without the trailing department. */
+function contact_excel_town($city, string $pattern): string
+{
+    return contact_excel_truthy($city) ? contact_excel_norm(preg_replace($pattern, '', contact_excel_string($city)) ?? '') : '';
+}
+
+/** identity(v) of institutions.js: first name and last (or usage) name. */
+function contact_excel_identity(array $contact): string
+{
+    $pick = static function(array $fields) use ($contact): string {
+        foreach ($fields as $field) if (contact_excel_truthy($contact[$field] ?? null)) return contact_excel_string($contact[$field]);
+        return '';
+    };
+    return contact_excel_norm($pick(['firstName']).' '.$pick(['lastName', 'usageName']));
+}
+
+/** Every derived key of a contact, as [mode, key] pairs. */
+function contact_excel_all_keys(array $contact): array
+{
+    $out = [];
+    foreach (['city', 'birth'] as $mode) foreach (contact_excel_contact_keys($contact, $mode) as $key) $out[$mode.'|'.$key] = [$mode, $key];
+    $town = contact_excel_town($contact['city'] ?? null, '/['.CONTACT_EXCEL_WS.']*\([0-9]+\)['.CONTACT_EXCEL_WS.']*$/Du');
+    if ($town !== '') {
+        $out['town|'.$town] = ['town', $town];
+        // identity() of institutions.js inside the same commune: homonym checks of the mayor migration.
+        $identity = contact_excel_identity($contact);
+        if ($identity !== '') $out['ident|'.$town.'|'.$identity] = ['ident', $town.'|'.$identity];
+    }
+    $commune = contact_excel_town($contact['city'] ?? null, '/['.CONTACT_EXCEL_WS.']*\(['.CONTACT_EXCEL_WS.']*[0-9]{2,5}['.CONTACT_EXCEL_WS.']*\)['.CONTACT_EXCEL_WS.']*$/Du');
+    if ($commune !== '') {
+        $out['commune|'.$commune] = ['commune', $commune];
+        // fullNameKey(firstName, last) of adjoint-import.js, for each of the three names.
+        $first = contact_excel_truthy($contact['firstName'] ?? null) ? contact_excel_string($contact['firstName']) : '';
+        foreach (['lastName', 'usageName', 'birthName'] as $field) {
+            $last = contact_excel_truthy($contact[$field] ?? null) ? contact_excel_string($contact[$field]) : '';
+            $name = contact_excel_norm($first.' '.$last);
+            $out['official|'.$commune.'|'.$name] = ['official', $commune.'|'.$name];
+        }
+    }
+    $links = [$contact['institutionId'] ?? null];
+    if (is_array($contact['mandates'] ?? null)) foreach ($contact['mandates'] as $mandate) if (is_array($mandate)) $links[] = $mandate['institutionId'] ?? null;
+    foreach ($links as $link) if (is_string($link) && $link !== '' && strlen($link) <= 768) $out['inst|'.$link] = ['inst', $link];
+    return array_values($out);
 }
 
 /** Recompute the identity keys of missing or stale rows (all of them, or the given ordinals). Caller holds the index lock. */
 function contact_excel_refresh(PDO $db, int $limit, ?array $ordinals = null): int
 {
-    $sql = 'SELECT c.ordinal,c.revision,c.payload FROM migration_contacts_work_v1 c LEFT JOIN migration_contact_identity_state_v1 st ON st.ordinal=c.ordinal
+    $sql = 'SELECT c.ordinal,c.revision,c.payload FROM migration_contacts_work_v1 c LEFT JOIN migration_contact_identity_state_v2 st ON st.ordinal=c.ordinal
         WHERE (st.ordinal IS NULL OR st.revision<>c.revision)';
     $args = [];
     if ($ordinals !== null) {
@@ -169,16 +216,17 @@ function contact_excel_refresh(PDO $db, int $limit, ?array $ordinals = null): in
         $states[] = ['o' => $ordinal, 'r' => (int)$row['revision']];
         $contact = json_decode($row['payload'], true, 512, JSON_THROW_ON_ERROR);
         if (!is_array($contact)) $contact = [];
-        foreach (['city', 'birth'] as $mode) {
-            foreach (contact_excel_contact_keys($contact, $mode) as $key) $entries[$ordinal.':'.contact_excel_hash($mode, $key)] = ['o' => $ordinal, 'h' => contact_excel_hash($mode, $key)];
+        foreach (contact_excel_all_keys($contact) as [$mode, $key]) {
+            $hash = contact_excel_hash($mode, $key);
+            $entries[$ordinal.':'.$hash] = ['o' => $ordinal, 'h' => $hash];
         }
     }
-    contact_lifecycle_statement($db, 'DELETE FROM migration_contact_identity_v1 WHERE ordinal IN '.contact_bulk_in(), [contact_bulk_ints($ids)]);
+    contact_lifecycle_statement($db, 'DELETE FROM migration_contact_identity_v2 WHERE ordinal IN '.contact_bulk_in(), [contact_bulk_ints($ids)]);
     foreach (array_chunk(array_values($entries), 5000) as $part) {
-        contact_lifecycle_statement($db, "INSERT INTO migration_contact_identity_v1 (key_hash,ordinal)
+        contact_lifecycle_statement($db, "INSERT INTO migration_contact_identity_v2 (key_hash,ordinal)
             SELECT UNHEX(j.h),j.o FROM JSON_TABLE(?, '$[*]' COLUMNS (o BIGINT UNSIGNED PATH '$.o', h CHAR(64) PATH '$.h')) j", [json_encode($part, JSON_THROW_ON_ERROR)]);
     }
-    contact_lifecycle_statement($db, "INSERT INTO migration_contact_identity_state_v1 (ordinal,revision)
+    contact_lifecycle_statement($db, "INSERT INTO migration_contact_identity_state_v2 (ordinal,revision)
         SELECT j.o,j.r FROM JSON_TABLE(?, '$[*]' COLUMNS (o BIGINT UNSIGNED PATH '$.o', r BIGINT UNSIGNED PATH '$.r')) j
         ON DUPLICATE KEY UPDATE revision=VALUES(revision)", [json_encode($states, JSON_THROW_ON_ERROR)]);
     return count($rows);
@@ -251,7 +299,7 @@ function contact_excel_match(PDO $db, array $input, array $actor): array
         $scopeCount = (int)contact_lifecycle_statement($db, 'SELECT COUNT(*)'.$plan['from'], $plan['args'])->fetchColumn();
         $rows = $byHash ? contact_lifecycle_statement($db, "SELECT LOWER(HEX(x.key_hash)) AS h,c.ordinal,c.revision,c.contact_id,c.payload
             FROM JSON_TABLE(?, '$[*]' COLUMNS (h CHAR(64) PATH '$')) j
-            JOIN migration_contact_identity_v1 x ON x.key_hash=UNHEX(j.h)
+            JOIN migration_contact_identity_v2 x ON x.key_hash=UNHEX(j.h)
             JOIN migration_contacts_work_v1 c ON c.ordinal=x.ordinal AND c.retired=0
             JOIN migration_contact_search_v1 s ON s.ordinal=c.ordinal AND s.institution=0
             ORDER BY c.ordinal", [json_encode(array_keys($byHash), JSON_THROW_ON_ERROR)])->fetchAll(PDO::FETCH_ASSOC) : [];
@@ -412,7 +460,7 @@ function contact_excel_apply(PDO $db, array $input, array $actor): array
             $keys = contact_excel_contact_keys($patch, $mode);
             if (!$keys) throw new ContactSqlProtected('Identité incomplète pour « '.contact_excel_label($patch).' ».');
             $homonym = contact_lifecycle_statement($db, "SELECT c.ordinal FROM JSON_TABLE(?, '$[*]' COLUMNS (h CHAR(64) PATH '$')) j
-                JOIN migration_contact_identity_v1 x ON x.key_hash=UNHEX(j.h)
+                JOIN migration_contact_identity_v2 x ON x.key_hash=UNHEX(j.h)
                 JOIN migration_contacts_work_v1 c ON c.ordinal=x.ordinal AND c.retired=0
                 JOIN migration_contact_search_v1 s ON s.ordinal=c.ordinal AND s.institution=0 LIMIT 1",
                 [json_encode(array_map(static fn($k) => contact_excel_hash($mode, $k), $keys), JSON_THROW_ON_ERROR)])->fetchColumn();

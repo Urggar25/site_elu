@@ -7,6 +7,11 @@ let busy = false;
 let status = "";
 let query = "";
 let selectedId = "";
+// Stockage SQL : seules les fiches utiles à l'écran sont lues, jamais toute la base.
+const sql = () => typeof sqlContactScreen !== "undefined" && sqlContactScreen.active;
+let sqlDir = { key:"", loading:false, contacts:null, error:"" };
+let sqlRecords = null, sqlPeople = 0, sqlScanning = false;
+const contactSource = () => sql() ? (sqlRecords||[]) : (adminState.localContacts||[]);
 
 const norm = (v) => String(v || "").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase().replace(/['’]/g," ").replace(/[^a-z0-9]+/g," ").trim().replace(/\s+/g," ");
 const cleanTown = (v) => norm(String(v || "").replace(/\s*\(\d+\)\s*$/, ""));
@@ -16,7 +21,7 @@ const values = (v) => Array.isArray(v.keywords) ? v.keywords : String(v.keywords
 const tagged = (v,t) => values(v).some(x=>norm(x)===t);
 const identity = (v) => norm((v.firstName||"")+" "+(v.lastName||v.usageName||""));
 const institutions = () => Array.isArray(adminState.institutions) ? adminState.institutions : [];
-const persons = () => (adminState.localContacts||[]).filter(v=>v.entityType!=="institution");
+const persons = () => sql() ? (sqlDir.contacts||[]) : (adminState.localContacts||[]).filter(v=>v.entityType!=="institution");
 const candidateEvidence = (v) => {
   const signals = [];
   const org = norm(v.organization), role = norm(v.role), label = norm(display(v));
@@ -33,7 +38,7 @@ function analyze() {
   const existing = institutions();
   const existingTowns = new Set(existing.map(x=>cleanTown(x.city)));
   const grouped = new Map();
-  for(const contact of adminState.localContacts||[]) {
+  for(const contact of contactSource()) {
     if (contact.entityType === "institution") continue;
     const town = cleanTown(contact.city);
     if(!town) continue;
@@ -80,9 +85,10 @@ function analyze() {
     }
   }
   return { items:result.sort((a,b)=>a.city.localeCompare(b.city,"fr")), warnings,
-    peopleCount: persons().length, existingCount:existing.length };
+    peopleCount: sql() ? sqlPeople : persons().length, existingCount:existing.length };
 }
 function refresh() {
+  if(sql()&&!sqlRecords){proposals={items:[],warnings:[],peopleCount:0,existingCount:institutions().length};choices=new Set();return;}
   proposals=analyze();
   choices=new Set(proposals.items.filter(p=>p.safe).map(p=>p.id));
 }
@@ -113,8 +119,8 @@ function plan() {
   const existingIds=new Set(institutions().map(x=>x.id));
   const byTown=new Set(institutions().map(x=>cleanTown(x.city)));
   const changes=[], created=[], newPeople=[], conflicts=[];
-  const usedContactIds=new Set((adminState.localContacts||[]).map(c=>c.id));
-  const byId=new Map((adminState.localContacts||[]).map(x=>[x.id,x]));
+  const usedContactIds=new Set(contactSource().map(c=>c.id));
+  const byId=new Map(contactSource().map(x=>[x.id,x]));
   const changed=new Map();
   for(const p of selected) {
     if(byTown.has(p.town)){conflicts.push(p.city+" : mairie déjà enregistrée");continue;}
@@ -172,8 +178,9 @@ function renderMigration() {
         <div><strong>${items.length}</strong><span>Fiches candidates</span></div>
         <div><strong>${items.filter(x=>x.safe).length}</strong><span>Rapprochements probables</span></div>
         <div><strong>${choices.size}</strong><span>Sélectionnées</span></div></div>
-      <div class="institution-actions"><button type="button" class="secondary-action" data-institution-backup>Exporter une sauvegarde JSON</button>
-        <button type="button" class="secondary-action" data-institution-refresh>Relancer l'analyse</button></div>
+      <div class="institution-actions">${sql() ? "" : `<button type="button" class="secondary-action" data-institution-backup>Exporter une sauvegarde JSON</button>`}
+        <button type="button" class="secondary-action" data-institution-refresh ${sqlScanning?"disabled":""}>${sql()&&!sqlRecords?"Lancer l'analyse":"Relancer l'analyse"}</button></div>
+      ${sql() ? `<p>Stockage SQL : l'analyse parcourt la base par lots côté serveur. Chaque fiche modifiée est journalisée avant écriture ; aucune sauvegarde complète n'est téléchargée.</p>` : ""}
       ${status ? `<p role="status">${escape(status)}</p>` : ""}
     </section>
     <section class="admin-panel"><h3>Propositions de migration</h3>
@@ -181,7 +188,7 @@ function renderMigration() {
       <div class="institution-candidates">${items.map(p=>`<label class="institution-candidate">
         <input type="checkbox" data-institution-choice="${escape(p.id)}" ${choices.has(p.id)?"checked":""} ${busy?"disabled":""}/>
         <span><strong>${escape(p.city)} — ${escape(display(p.contact))}</strong>
-          <small>${escape(p.evidence.join(", "))} · ${p.personId ? "Personne correspondante : "+escape(display((adminState.localContacts||[]).find(c=>c.id===p.personId)||{})) : "Aucune personne correspondante"}</small>
+          <small>${escape(p.evidence.join(", "))} · ${p.personId ? "Personne correspondante : "+escape(display(contactSource().find(c=>c.id===p.personId)||{})) : "Aucune personne correspondante"}</small>
           <small>Coordonnées à transférer : ${escape([p.contact.email,p.contact.phone,p.contact.streetNameFull||p.contact.streetName].filter(Boolean).join(" · ")||"Non renseignées")}</small>
           ${p.reason ? `<em>À examiner : ${escape(p.reason)}</em>` : '<em>Correspondance probable</em>'}
         </span></label>`).join("") || "<p>Aucune fiche candidate détectée.</p>"}</div>
@@ -189,15 +196,16 @@ function renderMigration() {
         ${current.conflicts.length ? escape(current.conflicts.join(" · ")) : ""}</p>
       <button type="button" class="primary-action" data-institution-apply ${busy||!current.created.length||!isAdmin()?"disabled":""}>Confirmer la migration sélectionnée</button>
     </section>
-    <section class="admin-panel"><h3>Restauration</h3><p>Une sauvegarde JSON ne sera pas supprimée automatiquement. En cas d'erreur, vous pouvez restaurer l'état des contacts et institutions depuis ce fichier (administrateur uniquement).</p>
-      <label>Fichier de sauvegarde <input type="file" data-institution-restore accept=".json,application/json" ${busy?"disabled":""}/></label></section>
+    ${sql() ? "" : `<section class="admin-panel"><h3>Restauration</h3><p>Une sauvegarde JSON ne sera pas supprimée automatiquement. En cas d'erreur, vous pouvez restaurer l'état des contacts et institutions depuis ce fichier (administrateur uniquement).</p>
+      <label>Fichier de sauvegarde <input type="file" data-institution-restore accept=".json,application/json" ${busy?"disabled":""}/></label></section>`}
     </div>`;
 }
 function renderDirectory() {
   const filtered=institutions().filter(x=>!query || norm(x.name+" "+x.city).includes(norm(query))).sort((a,b)=>String(a.city).localeCompare(String(b.city),"fr"));
-  const all=persons();
   const current=filtered.find(x=>x.id===selectedId)||filtered[0];
   if(current)selectedId=current.id;
+  const dir=sqlDirectory(current);
+  const all=persons();
   const mayor=all.find(p=>p.id===current?.mayorContactId);
   const deputies=all.filter(p=>current && ((current.deputyContactIds||[]).includes(p.id) ||
     (p.institutionId===current.id && ((Array.isArray(p.mandates)&&p.mandates.some(m=>m.role==="adjoint"&&m.active))||tagged(p,"adjoint")))));
@@ -215,13 +223,14 @@ function renderDirectory() {
     ${current ? `<section class="admin-panel"><h3>${escape(current.name)}</h3>
       <p>${escape([current.streetNumber,current.streetNameFull||current.streetName,current.postalCode,current.city].filter(Boolean).join(" "))}</p>
       <p>✉ ${escape(current.email||"Non renseigné")} · ☎ ${escape(current.phone||"Non renseigné")}</p>
+      ${dir?.loading ? `<p role="status">Chargement des contacts liés…</p>` : dir?.error ? `<p role="alert">${escape(dir.error)}</p>` : ""}
       <p><strong>Maire actuel :</strong> ${mayor ? escape(display(mayor)) : "Non renseigné"}</p>
       <p><strong>Adjoints liés :</strong> ${deputies.length ? deputies.map(p=>escape(display(p))).join(", ") : "Aucun adjoint associé"}</p>
       <p><strong>Anciens maires :</strong> ${former.length ? former.map(p=>escape(display(p))).join(", ") : "Aucun mandat historique enregistré"}</p>
       <label>Modifier le maire actuel
-        <select data-institution-mayor="${escape(current.id)}" ${!isAdmin()?"disabled":""}>
+        <select data-institution-mayor="${escape(current.id)}" ${!isAdmin()||dir?.loading||dir?.error?"disabled":""}>
           <option value="">Non renseigné</option>
-          ${available.map(p=>`<option value="${escape(p.id)}" ${p.id===mayor?.id?"selected":""}>${escape(display(p))}</option>`).join("")}
+          ${available.map(p=>`<option value="${escape(p.id)}" ${p.id===mayor?.id?"selected":""} ${p._sql&&!p._sql.linkable?"disabled":""}>${escape(display(p))}${p._sql&&!p._sql.linkable?" (identifiant en double)":""}</option>`).join("")}
         </select></label>
       <small>Le changement de maire conserve l'historique des mandats. Il retire le mot-clé « maire » à l'ancien titulaire et l'attribue au nouveau.</small>
       <details><summary>Modifier les coordonnées institutionnelles</summary>
@@ -242,6 +251,17 @@ async function persistMigration() {
   if(busy||!isAdmin())return;
   const action=plan();
   if(!action.created.length)return;
+  if(sql()){
+    if(!confirm("Créer "+action.created.length+" mairie(s), créer "+action.newPeople.length+" personne(s) et modifier "+action.changed.length+" fiche(s) ?"))return;
+    busy=true;renderAdmin();
+    try{
+      await sqlInstitutionApply("migration",new Map(contactSource().map(c=>[c.id,c])),action.changed,action.newPeople,action.created.map(item=>({item,base:null})),action.created.length+" mairies");
+      status="Migration enregistrée et vérifiée. Les anciennes fiches institutionnelles sont conservées mais ne sont plus comptées comme personnes. Relancez l'analyse pour la suite.";
+      sqlRecords=null;refresh();
+    }catch(e){status="Migration non enregistrée : "+e.message;}
+    finally{busy=false;renderAdmin();}
+    return;
+  }
   if(!confirm("Créer "+action.created.length+" mairie(s) et modifier "+action.changed.length+" fiche(s) ? Une sauvegarde JSON est recommandée avant confirmation."))return;
   // Automatically export a full pre-migration snapshot before any write.
   downloadFile("sauvegarde-avant-migration-"+new Date().toISOString().slice(0,10)+".json",
@@ -267,7 +287,7 @@ async function changeMayor(id,personId) {
   if(!confirm("Changer le maire de "+current.city+" ?"))return;
   const previous=cloneAdminState(),old=current.mayorContactId,now=new Date().toISOString();
   const mutations=new Map();
-  for(const person of adminState.localContacts) {
+  for(const person of sql()?persons():adminState.localContacts) {
     if(person.id!==old&&person.id!==personId)continue;
     let kw=values(person);
     const mandates=Array.isArray(person.mandates)?person.mandates.map(m=>({...m})):[];
@@ -280,6 +300,14 @@ async function changeMayor(id,personId) {
       if(!mandates.some(m=>m.institutionId===id&&m.role==="maire"&&m.active))mandates.push({role:"maire",institutionId:id,startDate:"",endDate:"",active:true});
     }
     mutations.set(person.id,{...person,entityType:"person",institutionId:personId===person.id?id:person.institutionId,keywords:kw,mandates,updatedAt:now});
+  }
+  if(sql()){
+    if(old&&!persons().some(p=>p.id===old)){showToast("L'ancien maire n'a pas pu être chargé : rechargez la page.");return;}
+    busy=true;renderAdmin();
+    try{await sqlInstitutionApply("directory",new Map(persons().map(p=>[p.id,p])),[...mutations.values()],[],[{item:{...current,mayorContactId:personId,updatedAt:now},base:current.updatedAt||""}],current.city);}
+    catch(e){showToast(e.message);}
+    finally{busy=false;renderAdmin();}
+    return;
   }
   busy=true;
   adminState.localContacts=adminState.localContacts.map(c=>mutations.get(c.id)||c);
@@ -300,9 +328,16 @@ async function createInstitution() {
   const previous=cloneAdminState(),now=new Date().toISOString();
   const id="mairie-"+town.replace(/ /g,"-");
   if(institutions().some(x=>x.id===id)){showToast("Identifiant déjà utilisé.");return;}
+  const entry={id,kind:"mairie",name:"Mairie de "+city,city,mayorContactId:"",deputyContactIds:[],createdAt:now,updatedAt:now};
+  if(sql()){
+    busy=true;renderAdmin();
+    try{await sqlInstitutionApply("directory",new Map(),[],[],[{item:entry,base:null}],city);selectedId=id;}
+    catch(error){showToast(error.message||"Création impossible.");}
+    finally{busy=false;renderAdmin();}
+    return;
+  }
   busy=true;
-  adminState.institutions=[...institutions(),{id,kind:"mairie",name:"Mairie de "+city,city,
-    mayorContactId:"",deputyContactIds:[],createdAt:now,updatedAt:now}];
+  adminState.institutions=[...institutions(),entry];
   selectedId=id;
   try{if(!await saveAdminStateToDatabaseOnly("creation","institution",city,previous))showToast("Création non enregistrée.");}
   catch(error){adminState=normalizeAdminState(previous);resetContactLookupCaches();showToast(error.message||"Création impossible.");}
@@ -318,6 +353,13 @@ async function saveInstitutionDetails(id,button) {
     data[input.dataset.institutionField]=String(input.value||"").trim().slice(0,250);
   });
   if(!data.name){showToast("Le nom ne peut pas être vide.");return;}
+  if(sql()){
+    busy=true;renderAdmin();
+    try{await sqlInstitutionApply("directory",new Map(),[],[],[{item:{...entry,...data,updatedAt:new Date().toISOString()},base:entry.updatedAt||""}],entry.city);}
+    catch(error){showToast(error.message||"Enregistrement impossible.");}
+    finally{busy=false;renderAdmin();}
+    return;
+  }
   const previous=cloneAdminState();
   busy=true;
   adminState.institutions=institutions().map(i=>i.id===id?{...i,...data,updatedAt:new Date().toISOString()}:i);
@@ -339,16 +381,60 @@ async function restore(file) {
   catch(e){adminState=normalizeAdminState(previous);resetContactLookupCaches();status=e.message;}
   finally{busy=false;refresh();renderAdmin();}
 }
-function exportInstitutions() {
+async function exportInstitutions() {
+  // Stockage SQL : les noms des maires sont résolus par leurs identifiants uniques, par lots.
+  const mayors=new Map(persons().map(p=>[p.id,p]));
+  if(sql()){
+    const ids=[...new Set(institutions().map(i=>i.mayorContactId).filter(Boolean))];
+    try{
+      for(let i=0;i<ids.length;i+=200){
+        const data=await sqlScreenRequest({action:"lookup",ids:ids.slice(i,i+200)});
+        (data.rows||[]).forEach(row=>mayors.set(row.linkId,row.contact));
+      }
+    }catch(error){showToast("Export impossible : "+error.message);return;}
+  }
   const rows=[["Institution","Commune","Adresse","Code postal","Téléphone","Email","Maire actuel"]];
-  for(const i of institutions()){const p=persons().find(c=>c.id===i.mayorContactId);
+  for(const i of institutions()){const p=mayors.get(i.mayorContactId);
     rows.push([i.name,i.city,[i.streetNumber,i.streetNameFull||i.streetName].filter(Boolean).join(" "),i.postalCode,i.phone,i.email,p?display(p):""]);}
   const csv=rows.map(r=>r.map(x=>'"'+String(x??"").replace(/"/g,'""')+'"').join(";")).join("\r\n");
   downloadFile("institutions-mairies.csv","\uFEFF"+csv,"text/csv;charset=utf-8");
 }
+function sqlDirectory(current) {
+  if(!sql()||!current)return null;
+  const key=current.id+"|"+adminStateVersion;
+  if(sqlDir.key!==key&&!sqlDir.loading){
+    sqlDir={key,loading:true,contacts:null,error:""};
+    sqlScreenBulk({action:"inst-directory",institutionId:current.id},false)
+      .then(data=>{if(sqlDir.key===key)sqlDir={key,loading:false,contacts:(data.contacts||[]).map(sqlInstitutionContact),error:""};})
+      .catch(error=>{if(sqlDir.key===key)sqlDir={key,loading:false,contacts:null,error:error.message||"Chargement impossible."};})
+      .finally(()=>{if(activeAdminSection==="institutions")renderAdmin();});
+  }
+  return sqlDir;
+}
+async function sqlAnalyze() {
+  if(sqlScanning)return;
+  sqlScanning=true;status="Analyse SQL en cours…";renderAdmin();
+  const records=new Map();let after="0",scanned=0;
+  try{
+    for(let step=0;step<100000;step++){
+      const data=await sqlScreenBulk({action:"inst-scan",after},false);
+      if(data.people!=null)sqlPeople=Number(data.people)||0;
+      (data.records||[]).forEach(row=>records.set(row.ordinal,sqlInstitutionContact(row)));
+      scanned+=Number(data.scanned)||0;
+      status="Analyse SQL : "+scanned+" fiches parcourues, "+records.size+" retenues…";
+      if(activeAdminSection==="institution-migration")renderAdmin();
+      if(!data.next)break;
+      after=data.next;
+    }
+    sqlRecords=[...records.values()];
+    status="Analyse terminée : "+scanned+" fiches parcourues.";
+    refresh();
+  }catch(error){status="Analyse interrompue : "+(error.message||"erreur");}
+  finally{sqlScanning=false;renderAdmin();}
+}
 document.addEventListener("click",(event)=>{
   if(activeAdminSection==="institution-migration"){
-    if(event.target.closest("[data-institution-refresh]")){refresh();renderAdmin();return;}
+    if(event.target.closest("[data-institution-refresh]")){if(sql()){sqlAnalyze();return;}refresh();renderAdmin();return;}
     if(event.target.closest("[data-institution-backup]")){backup();return;}
     if(event.target.closest("[data-institution-apply]")){persistMigration();return;}
   }

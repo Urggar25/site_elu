@@ -6,6 +6,9 @@
   let busy = false;
   let message = "";
   let report = null;
+  // Stockage SQL : maires actuels et personnes nommées dans le fichier, lus côté serveur.
+  const sql = () => typeof sqlContactScreen !== "undefined" && sqlContactScreen.active;
+  let sqlContacts = null;
 
   const escape = (value) => String(value == null ? "" : value).replace(/[&<>"']/g,
     (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" })[c]);
@@ -143,7 +146,7 @@
 
   function calculate() {
     if (!source) return null;
-    const contacts = (adminState.localContacts || []).filter((contact) => contact.entityType !== "institution");
+    const contacts = (sql() ? (sqlContacts || []) : (adminState.localContacts || [])).filter((contact) => contact.entityType !== "institution");
     const byTown = new Map();
     for (const contact of contacts) {
       const town = communeKey(contact.city);
@@ -305,6 +308,23 @@
     </div>`;
   }
 
+  async function loadSqlContacts() {
+    const towns = new Map();
+    for (const person of source.persons) {
+      if (!towns.has(person.townKey)) towns.set(person.townKey, new Set());
+      towns.get(person.townKey).add(person.nameKey);
+    }
+    const items = [...towns].map(([commune, names]) => ({ commune, names: [...names] }));
+    const found = new Map();
+    for (let i = 0; i < items.length; i += 300) {
+      message = "Recherche des fiches existantes : " + i + " / " + items.length + " communes…";
+      if (isActive()) renderAdmin();
+      const data = await sqlScreenBulk({ action: "inst-officials", communes: items.slice(i, i + 300) }, false);
+      (data.contacts || []).forEach((row) => found.set(row.ordinal, sqlInstitutionContact(row)));
+    }
+    sqlContacts = [...found.values()];
+  }
+
   async function handleFile(file) {
     if (!file || busy) return;
     busy = true; message = ""; source = null; report = null;
@@ -313,6 +333,7 @@
       const rows = await readRows(file);
       source = normalizeRows(rows);
       source.fileName = file.name;
+      if (sql()) await loadSqlContacts();
       message = "Fichier lu. Vérifiez les chiffres et confirmez l'opération.";
     } catch (error) {
       console.error("Erreur import adjoint", error);
@@ -327,12 +348,26 @@
     const answer = confirm("Appliquer " + plan.updated.length + " modifications et créer " +
       plan.created.length + " fiches ? Cette action modifie votre base de contacts.");
     if (!answer) return;
-    // Keep the previous contacts array for a guaranteed rollback on an API failure.
-    const previousState = cloneAdminState();
-    const replacements = new Map(plan.updated.map((person) => [person.id, person]));
     const detail = plan.addedMaires + " maire(s) tagués, " + plan.formerMaires +
       " ancien(s) maire(s) détagués, " + plan.addedAdjoints +
       " adjoint(s) tagués, " + plan.created.length + " fiche(s) créées.";
+    if (sql()) {
+      busy = true; renderAdmin();
+      try {
+        const bases = new Map((adminState.institutions || []).map((item) => [item.id, item.updatedAt || ""]));
+        await sqlInstitutionApply("adjoint", new Map((sqlContacts || []).map((c) => [c.id, c])), plan.updated, plan.created,
+          plan.institutionsUpdated.map((item) => ({ item, base: bases.get(item.id) ?? null })), detail);
+        report = detail; source = null; sqlContacts = null;
+        message = "Mise à jour enregistrée et vérifiée en base SQL.";
+        showToast("Import des élus enregistré.");
+      } catch (error) {
+        message = "Import non enregistré : " + (error.message || "erreur inconnue") + " Relisez le fichier pour recalculer.";
+      } finally { busy = false; if (isActive()) renderAdmin(); }
+      return;
+    }
+    // Keep the previous contacts array for a guaranteed rollback on an API failure.
+    const previousState = cloneAdminState();
+    const replacements = new Map(plan.updated.map((person) => [person.id, person]));
     busy = true;
     adminState.localContacts = adminState.localContacts.map((person) => replacements.get(person.id) || person).concat(plan.created);
     const byInstitution = new Map(plan.institutionsUpdated.map((item) => [item.id, item]));

@@ -1287,6 +1287,10 @@ if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true) {
             require_once __DIR__.'/contact_sql_bulk.php';
             json_response(['ok'=>true,'verified'=>true]+contact_bulk_dispatch($database,$input,$actor));
         }
+        if (preg_match('/^inst-[a-z]+$/D',(string)($input['action'] ?? ''))) {
+            require_once __DIR__.'/contact_sql_institutions.php';
+            json_response(['ok'=>true,'verified'=>true]+contact_inst_dispatch($database,$input,$actor));
+        }
         if (($input['action'] ?? '')==='retire'&&!can_administer($actor)) json_response(['ok'=>false,'error'=>'Suppression réservée aux administrateurs.'],403);
         $result=contact_screen_mutate($database,$input,$actor);
         json_response(['ok'=>true,'verified'=>true]+$result);

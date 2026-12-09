@@ -49,6 +49,7 @@ echo "Contact SQL bulk rules OK\n";
 // Identity keys: expected values produced by bulkKey in bulk-contact-update.js.
 require __DIR__.'/../api/contact_sql_excel.php';
 require __DIR__.'/../api/contact_sql_mail.php';
+require __DIR__.'/../api/contact_sql_institutions.php';
 foreach ([
     ["DUPONT", "Jean", "Lure", "city", "[\"dupont\",\"jean\",\"lure\"]"],
     ["D'ARTAGNAN-Été", "  Jean-Pierre  Marie", "Saint-Étienne", "city", "[\"d artagnan ete\",\"jean pierre\",\"saint etienne\"]"],
@@ -67,6 +68,12 @@ foreach ([
 bulk_assert(contact_excel_contact_keys(['lastName' => 'Martin', 'usageName' => 'MARTIN', 'birthName' => 'Durand', 'firstName' => 'Léa Anne', 'city' => 'Lure'], 'city')
     === ['["martin","lea","lure"]', '["durand","lea","lure"]'], 'Clés de la fiche (nom, usage, naissance)');
 bulk_assert(contact_excel_contact_keys(['lastName' => 'Martin', 'firstName' => 'Léa', 'birthDate' => '1980-07-03'], 'birth') === ['["martin","lea","1980-07-03"]'], 'Clé par date de naissance');
+bulk_assert(contact_inst_evidence(['organization' => 'Mairie de Lure', 'email' => 'accueil.mairie@lure.fr', 'firstName' => 'Jean', 'lastName' => 'Dupont']) === ['organisation mairie', 'courriel mairie'], 'Indices institutionnels');
+bulk_assert(contact_inst_evidence(['lastName' => 'Hôtel de Ville']) === ['nom institutionnel'] && contact_inst_mayor_tagged(['keywords' => 'Sport; MAIRE']), 'Nom institutionnel et mot-clé maire');
+$keys = array_column(contact_excel_all_keys(['firstName' => 'Léa', 'lastName' => 'Nouveau', 'city' => 'Lure (70)', 'institutionId' => 'mairie-lure', 'mandates' => [['institutionId' => 'mairie-x']]]), 1, 0);
+bulk_assert(($keys['town'] ?? null) === 'lure' && ($keys['ident'] ?? null) === 'lure|lea nouveau' && ($keys['commune'] ?? null) === 'lure', 'Clés de commune');
+$links = array_map(static fn($k) => $k[1], array_filter(contact_excel_all_keys(['institutionId' => 'mairie-lure', 'mandates' => [['institutionId' => 'mairie-x']]]), static fn($k) => $k[0] === 'inst'));
+bulk_assert(array_values($links) === ['mairie-lure', 'mairie-x'], 'Clés d’institution');
 echo "Contact SQL identity keys OK\n";
 
 $host = getenv('CONTACT_BULK_TEST_DB_HOST');
@@ -189,7 +196,7 @@ bulk_throws(fn() => contact_bulk_dispatch($db, ['action' => 'bulk-retire', 'rece
 
 // Excel update: identity index, server matching, verified batches.
 do {$step = contact_bulk_dispatch($db, ['action' => 'bulk-identity'], $moderator);} while ($step['remaining'] > 0);
-bulk_assert((int)$db->query('SELECT COUNT(*) FROM migration_contact_identity_state_v1')->fetchColumn() === 8, 'Index d’identité préparé');
+bulk_assert((int)$db->query('SELECT COUNT(*) FROM migration_contact_identity_state_v2')->fetchColumn() === 8, 'Index d’identité préparé');
 $key = static fn(string $n, string $f, string $c): string => contact_excel_key($n, $f, $c, 'city');
 $all = ['filters' => ['includeDeceased' => true]];
 $match = static fn(array $keys, array $scope) => contact_bulk_dispatch($db, ['action' => 'bulk-match', 'mode' => 'city', 'keys' => $keys, 'fields' => ['email'], 'scope' => $scope], $moderator);
@@ -245,6 +252,51 @@ $mail = contact_mail_recipients($db, $meta(), 'M1', [], $optedIn);
 bulk_assert($mail['members'] === 2 && array_column($mail['recipients'], 'email') === ['zoe@example.test'] && $mail['recipients'][0]['firstName'] === 'Zoé', 'Destinataires : doublon, décès et fiche retirée exclus');
 bulk_assert(contact_mail_recipients($db, $meta(), 'M1', ['zoe@example.test' => true], $optedIn)['recipients'] === [], 'Désinscription respectée');
 bulk_throws(fn() => contact_mail_recipients($db, $meta(), 'absente', [], $optedIn), InvalidArgumentException::class, 'Liste inconnue refusée');
+
+// Institutions: directory, mayor change, deputies import, reorganisation.
+$inst = static fn(array $input, array $who) => contact_inst_dispatch($db, $input, $who);
+$institution = static function(string $id) use ($meta): ?array {foreach ($meta()['institutions'] as $i) if ($i['id'] === $id) return $i; return null;};
+$lureItem = ['id' => 'mairie-lure', 'kind' => 'mairie', 'name' => 'Mairie de Lure', 'city' => 'Lure', 'mayorContactId' => '', 'deputyContactIds' => [], 'updatedAt' => 't0'];
+$inst(['action' => 'inst-apply', 'kind' => 'directory', 'receipt' => $receipt(), 'institutions' => [['item' => $lureItem, 'base' => null]]], $admin);
+bulk_assert($institution('mairie-lure')['name'] === 'Mairie de Lure', 'Mairie créée');
+bulk_throws(fn() => $inst(['action' => 'inst-apply', 'kind' => 'directory', 'receipt' => $receipt(), 'institutions' => [['item' => $lureItem, 'base' => null]]], $admin), ContactSqlRevisionConflict::class, 'Création en double refusée');
+bulk_throws(fn() => $inst(['action' => 'inst-apply', 'kind' => 'directory', 'receipt' => $receipt(), 'institutions' => [['item' => $lureItem, 'base' => 't0']]], $moderator), ContactSqlProtected::class, 'Annuaire réservé aux administrateurs');
+$dir = $inst(['action' => 'inst-directory', 'institutionId' => 'mairie-lure'], $moderator);
+bulk_assert(array_map('intval', array_column($dir['contacts'], 'ordinal')) === [2, 5, $new] && $dir['contacts'][0]['contact']->id === 'C2', 'Personnes de la commune');
+$r2 = $revision(2);
+$mayor = ['action' => 'inst-apply', 'kind' => 'directory', 'receipt' => $receipt(),
+    'updates' => [['ordinal' => '2', 'revision' => (string)$r2, 'patch' => ['keywords' => ['Culture', 'Bénévole', 'Import', 'maire'], 'institutionId' => 'mairie-lure', 'entityType' => 'person',
+        'mandates' => [['role' => 'maire', 'institutionId' => 'mairie-lure', 'startDate' => '', 'endDate' => '', 'active' => true]]]]],
+    'institutions' => [['item' => ['mayorContactId' => 'C2', 'updatedAt' => 't1'] + $lureItem, 'base' => 't0']]];
+$inst($mayor, $admin);
+bulk_assert($institution('mairie-lure')['mayorContactId'] === 'C2' && $payload(2)['mandates'][0]['active'] === true && in_array('maire', $keywords(2), true), 'Maire changé');
+bulk_assert($inst($mayor, $admin)['replayed'] === true && $revision(2) === $r2 + 1, 'Changement rejoué sans double écriture');
+bulk_throws(fn() => $inst(['receipt' => $receipt()] + $mayor, $admin), ContactSqlRevisionConflict::class, 'Fiche ou institution périmée refusée');
+bulk_throws(fn() => $inst(['action' => 'inst-apply', 'kind' => 'directory', 'receipt' => $receipt(), 'institutions' => [['item' => ['mayorContactId' => 'DUP', 'updatedAt' => 't2'] + $lureItem, 'base' => 't1']]], $admin), ContactSqlProtected::class, 'Référence ambiguë refusée');
+bulk_throws(fn() => $inst(['action' => 'inst-apply', 'kind' => 'adjoint', 'receipt' => $receipt(), 'updates' => [['ordinal' => '6', 'revision' => (string)$revision(6), 'patch' => ['entityType' => 'institution']]]], $moderator), ContactSqlProtected::class, 'Transformation réservée à la réorganisation');
+$officials = $inst(['action' => 'inst-officials', 'communes' => [['commune' => 'lure', 'names' => ['lea nouveau', 'jean neuf']]]], $moderator);
+bulk_assert(array_map('intval', array_column($officials['contacts'], 'ordinal')) === [2, $new], 'Maire actuel et élu nommé retrouvés');
+$deputy = ['firstName' => 'Jean', 'lastName' => 'NEUF', 'city' => 'Lure', 'category' => 'elu local', 'keywords' => ['adjoint'], 'entityType' => 'person', 'institutionId' => 'mairie-lure',
+    'mandates' => [['role' => 'adjoint', 'institutionId' => 'mairie-lure', 'startDate' => '', 'endDate' => '', 'active' => true]]];
+$imported = $inst(['action' => 'inst-apply', 'kind' => 'adjoint', 'receipt' => $receipt(), 'creates' => [['ref' => 'NEUF_JEAN', 'fields' => $deputy]],
+    'institutions' => [['item' => ['mayorContactId' => 'C2', 'deputyContactIds' => ['NEUF_JEAN'], 'updatedAt' => 't2'] + $lureItem, 'base' => 't1']]], $moderator);
+bulk_assert($imported['ids'] === ['NEUF_JEAN' => 'NEUF_JEAN'] && $institution('mairie-lure')['deputyContactIds'] === ['NEUF_JEAN'], 'Adjoint créé et lié');
+$again = $inst(['action' => 'inst-apply', 'kind' => 'adjoint', 'receipt' => $receipt(), 'creates' => [['ref' => 'NEUF_JEAN', 'fields' => ['firstName' => 'Jean', 'lastName' => 'NEUF', 'city' => 'Vesoul']]]], $moderator);
+bulk_assert($again['ids'] === ['NEUF_JEAN' => 'NEUF_JEAN_2'], 'Identifiant suffixé comme dans le navigateur');
+$linked = $inst(['action' => 'inst-directory', 'institutionId' => 'mairie-lure'], $moderator);
+bulk_assert(in_array('NEUF_JEAN', array_map(static fn($r) => $r['contact']->id, $linked['contacts']), true), 'Adjoint visible dans l’annuaire');
+$scan = $inst(['action' => 'inst-scan', 'after' => '0'], $admin);
+bulk_assert($scan['next'] === null && $scan['people'] >= 7 && in_array('2', array_column($scan['records'], 'ordinal'), true), 'Analyse de réorganisation');
+bulk_throws(fn() => $inst(['action' => 'inst-scan', 'after' => '0'], $moderator), ContactSqlProtected::class, 'Analyse réservée');
+bulk_throws(fn() => $inst(['action' => 'inst-apply', 'kind' => 'migration', 'receipt' => $receipt(), 'updates' => [['ordinal' => '7', 'revision' => (string)$revision(7),
+    'patch' => ['entityType' => 'institution', 'category' => 'institution', 'institutionId' => 'mairie-vesoul', 'keywords' => ['institutionnel']]]],
+    'institutions' => [['item' => ['id' => 'mairie-vesoul', 'name' => 'Mairie de Vesoul', 'city' => 'Vesoul', 'mayorContactId' => '', 'deputyContactIds' => [], 'legacyContactId' => 'DUP', 'updatedAt' => 'v0'], 'base' => null]]], $admin), ContactSqlProtected::class, 'Fiche historique ambiguë jamais rattachée');
+$migrated = ['action' => 'inst-apply', 'kind' => 'migration', 'receipt' => $receipt(), 'updates' => [['ordinal' => '4', 'revision' => (string)$revision(4),
+    'patch' => ['entityType' => 'institution', 'category' => 'institution', 'institutionId' => 'mairie-gray', 'keywords' => ['institutionnel']]]],
+    'institutions' => [['item' => ['id' => 'mairie-gray', 'name' => 'Mairie de Gray', 'city' => 'Gray', 'mayorContactId' => '', 'deputyContactIds' => [], 'legacyContactId' => 'C4', 'updatedAt' => 'g0'], 'base' => null]]];
+bulk_throws(fn() => $inst($migrated, $moderator), ContactSqlProtected::class, 'Réorganisation réservée');
+$inst($migrated, $admin);
+bulk_assert((int)$db->query('SELECT institution FROM migration_contact_search_v1 WHERE ordinal=4')->fetchColumn() === 1 && $payload(4)['entityType'] === 'institution' && $institution('mairie-gray')['legacyContactId'] === 'C4', 'Fiche institutionnelle séparée des personnes');
 
 // Historical sources untouched.
 bulk_assert((string)$db->query('SELECT SHA2(GROUP_CONCAT(payload ORDER BY ordinal),256) FROM migration_contacts_v1')->fetchColumn() === $snapshot, 'Miroir inchangé');
