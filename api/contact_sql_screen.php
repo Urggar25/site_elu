@@ -148,6 +148,9 @@ function contact_screen_plan(array $filters,array $metadata): array {
         $where[]="c.ordinal IN (SELECT j.ord FROM JSON_TABLE(?, '$[*]' COLUMNS (ord BIGINT UNSIGNED PATH '$')) j)";
         $args[]=json_encode($selected,JSON_THROW_ON_ERROR);
     }
+    if (($filters['linkOnly'] ?? false)===true) {
+        $where[]='EXISTS (SELECT 1 FROM migration_contact_alias_v1 a WHERE a.ordinal=c.ordinal AND NOT EXISTS (SELECT 1 FROM migration_contact_alias_v1 o WHERE o.alias_id=a.alias_id AND o.ordinal<>c.ordinal))';
+    }
     $sort=$filters['sortBy'] ?? '';
     // Historical positions keep their order; newly created rows appear first as in the existing UI.
     $boundary='(SELECT source_contact_count FROM migration_admin_metadata_v1 WHERE id=1)';
@@ -164,10 +167,13 @@ function contact_screen_page(PDO $db,array $filters,array $metadata): array {
     $plan=contact_screen_plan($filters,$metadata);
     $total=(int)contact_lifecycle_statement($db,'SELECT COUNT(*)'.$plan['from'],$plan['args'])->fetchColumn();
     $page=min($page,max(1,(int)ceil($total/$limit)));
-    $rows=contact_lifecycle_statement($db,'SELECT c.ordinal,c.revision,c.contact_id,c.payload'.$plan['from'].' ORDER BY '.$plan['order'].' LIMIT ? OFFSET ?',array_merge($plan['args'],[$limit,($page-1)*$limit]))->fetchAll(PDO::FETCH_ASSOC);
+    $rows=contact_lifecycle_statement($db,"SELECT c.ordinal,c.revision,c.contact_id,c.payload,
+        (SELECT CONVERT(a.alias_id USING utf8mb4) FROM migration_contact_alias_v1 a WHERE a.ordinal=c.ordinal
+         AND NOT EXISTS (SELECT 1 FROM migration_contact_alias_v1 o WHERE o.alias_id=a.alias_id AND o.ordinal<>c.ordinal)
+         ORDER BY (a.alias_id=c.contact_id) DESC,a.alias_id LIMIT 1) AS link_id".$plan['from'].' ORDER BY '.$plan['order'].' LIMIT ? OFFSET ?',array_merge($plan['args'],[$limit,($page-1)*$limit]))->fetchAll(PDO::FETCH_ASSOC);
     $result=[];
     foreach ($rows as $row) {
-        $result[]=['ordinal'=>(string)$row['ordinal'],'revision'=>(string)$row['revision'],'historicalId'=>$row['contact_id'],'contact'=>json_decode($row['payload'],false,512,JSON_THROW_ON_ERROR)];
+        $result[]=['ordinal'=>(string)$row['ordinal'],'revision'=>(string)$row['revision'],'historicalId'=>$row['contact_id'],'linkId'=>$row['link_id'],'contact'=>json_decode($row['payload'],false,512,JSON_THROW_ON_ERROR)];
     }
     $people=(int)$db->query('SELECT COUNT(*) FROM migration_contacts_work_v1 c JOIN migration_contact_search_v1 s ON c.ordinal=s.ordinal WHERE c.retired=0 AND s.institution=0')->fetchColumn();
     return ['total'=>$total,'people'=>$people,'page'=>$page,'rows'=>$result];
@@ -375,4 +381,19 @@ function contact_screen_import(PDO $db,array $rows,array $actor): array {
         $db->commit();
         return ['imported'=>$created+$edited,'created'=>$created,'edited'=>$edited,'verified'=>true];
     } catch (Throwable $e) {if ($db->inTransaction()) $db->rollBack();throw $e;}
+}
+
+/** Resolve only unique historical aliases. An ambiguous reference is never silently reassigned. */
+function contact_screen_lookup(PDO $db,array $ids): array {
+    if (!array_is_list($ids)||count($ids)>200) throw new InvalidArgumentException('Lot de références invalide.');
+    foreach ($ids as $id) if (!is_string($id)||$id===''||strlen($id)>768) throw new InvalidArgumentException('Référence invalide.');
+    $ids=array_values(array_unique($ids));
+    $rows=contact_lifecycle_statement($db,"SELECT CONVERT(a.alias_id USING utf8mb4) AS link_id,c.ordinal,c.revision,c.contact_id,c.payload
+        FROM JSON_TABLE(?, '$[*]' COLUMNS (ref_id VARCHAR(768) PATH '$')) j
+        JOIN migration_contact_alias_v1 a ON a.alias_id=BINARY j.ref_id
+        JOIN migration_contacts_work_v1 c ON c.ordinal=a.ordinal AND c.retired=0
+        WHERE NOT EXISTS (SELECT 1 FROM migration_contact_alias_v1 o WHERE o.alias_id=a.alias_id AND o.ordinal<>a.ordinal)",
+        [json_encode($ids,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE)])->fetchAll(PDO::FETCH_ASSOC);
+    return array_map(static fn($r)=>['linkId'=>$r['link_id'],'ordinal'=>(string)$r['ordinal'],'revision'=>(string)$r['revision'],
+        'historicalId'=>$r['contact_id'],'contact'=>json_decode($r['payload'],false,512,JSON_THROW_ON_ERROR)],$rows);
 }
