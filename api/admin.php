@@ -1231,6 +1231,25 @@ if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true) {
             $version=(string)$database->query('SELECT CAST(UNIX_TIMESTAMP(updated_at) AS CHAR) FROM migration_admin_metadata_v1 WHERE id=1')->fetchColumn();
             json_response(['ok'=>true,'verified'=>true,'version'=>$version]);
         }
+        if (($input['action'] ?? '')==='list-export-rows') {
+            $database->beginTransaction();
+            $meta=contact_screen_state($database);
+            $id=$input['id']??null;
+            if (!is_string($id)||$id==='') throw new InvalidArgumentException('Liste invalide.');
+            $plan=contact_screen_plan(['savedListId'=>$id,'includeDeceased'=>true],$meta['state']);
+            $count=(int)contact_lifecycle_statement($database,'SELECT COUNT(*)'.$plan['from'],$plan['args'])->fetchColumn();
+            if ($count>10000) throw new InvalidArgumentException('Export Excel limité à 10 000 fiches dans cette version. Réduisez la liste.');
+            $rows=contact_lifecycle_statement($database,'SELECT c.ordinal,c.payload'.$plan['from'].' ORDER BY '.$plan['order'],$plan['args'])->fetchAll(PDO::FETCH_ASSOC);
+            if (count($rows)!==$count) throw new RuntimeException('Export incomplet.');
+            $result=[];$bytes=0;
+            foreach ($rows as $row) {
+                $bytes+=strlen($row['payload']);
+                if ($bytes>16777216) throw new InvalidArgumentException('Export Excel trop volumineux.');
+                $result[]=['ordinal'=>(string)$row['ordinal'],'contact'=>json_decode($row['payload'],false,512,JSON_THROW_ON_ERROR)];
+            }
+            $database->commit();
+            json_response(['ok'=>true,'total'=>$count,'rows'=>$result]);
+        }
         if (($input['action'] ?? '')==='list-preview') {
             $database->beginTransaction();
             $meta=contact_screen_state($database);
