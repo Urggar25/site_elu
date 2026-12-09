@@ -14,7 +14,9 @@ require_once __DIR__.'/contact_sql_screen.php';
 const CONTACT_BULK_CHUNK = 2000;
 const CONTACT_BULK_RETIRE_MAX = 300000;
 const CONTACT_BULK_KEYWORD_MAX = 50000;
-const CONTACT_BULK_LIST_MAX = 20000;
+const CONTACT_BULK_LIST_MAX = 50000;
+const CONTACT_BULK_ROWS_MAX = 300000;
+const CONTACT_BULK_ROWS_PAGE = 5000;
 const CONTACT_BULK_REPAIR_SCAN = 2000;
 const CONTACT_BULK_REPAIR_APPLY = 500;
 const CONTACT_BULK_SUSPECT = '/(?:Ã.|Â[\x{0080}-\x{00BF}]|â[€œ„]|\x{FFFD})/u';
@@ -337,7 +339,11 @@ function contact_bulk_list(PDO $db, array $input, array $actor): array
         $hex[16] = dechex(8 | (hexdec($hex[16]) & 3));
         $id = substr($hex, 0, 8).'-'.substr($hex, 8, 4).'-'.substr($hex, 12, 4).'-'.substr($hex, 16, 4).'-'.substr($hex, 20);
         $now = gmdate('Y-m-d\TH:i:s.v\Z');
-        array_unshift($lists, (object)['id' => $id, 'name' => $name, 'listType' => 'manual', 'includeIds' => array_map('strval', array_keys($ids)),
+        $members = array_map('strval', array_keys($ids));
+        // A frozen list keeps the members of its source at this instant, as freezeSavedContactSearch does.
+        array_unshift($lists, ($input['snapshot'] ?? false) === true
+            ? (object)['id' => $id, 'name' => $name, 'isSnapshot' => true, 'snapshotIds' => $members, 'filters' => new stdClass(), 'createdAt' => $now, 'updatedAt' => $now, 'createdBy' => (string)$actor['id']]
+            : (object)['id' => $id, 'name' => $name, 'listType' => 'manual', 'includeIds' => $members,
             'excludeIds' => [], 'filters' => new stdClass(), 'createdAt' => $now, 'updatedAt' => $now, 'createdBy' => (string)$actor['id']]);
         $after->savedContactSearches = $lists;
         $version = contact_bulk_save_metadata($db, $before, $after, $actor, 'creation', 'recherche contact enregistree', $name);
@@ -668,12 +674,55 @@ function contact_bulk_repair_apply(PDO $db, array $input, array $actor): array
     }
 }
 
+/**
+ * Members of a saved list for the Excel exports, by pages in ordinal order, restricted to the
+ * requested fields. Every page states the metadata version it was read at, so the browser stops
+ * if a list definition changed during the export.
+ */
+function contact_bulk_rows(PDO $db, array $input, array $actor): array
+{
+    $id = $input['id'] ?? null;
+    $fields = $input['fields'] ?? null;
+    if (!is_string($id) || $id === '' || strlen($id) > 300) throw new InvalidArgumentException('Liste invalide.');
+    if (!is_array($fields) || !array_is_list($fields) || !$fields || count($fields) > 200) throw new InvalidArgumentException('Champs invalides.');
+    foreach ($fields as $field) if (!is_string($field) || !preg_match('/^[A-Za-z][A-Za-z0-9_]{0,100}$/D', $field)) throw new InvalidArgumentException('Champ invalide.');
+    $after = contact_sql_pos($input['after'] ?? '0', 'after', 0, PHP_INT_MAX);
+    $db->beginTransaction();
+    try {
+        $meta = contact_screen_state($db);
+        $plan = contact_screen_plan(['savedListId' => $id, 'includeDeceased' => true], $meta['state']);
+        $result = ['version' => $meta['version']];
+        if ($after === 0) {
+            $total = (int)contact_lifecycle_statement($db, 'SELECT COUNT(*)'.$plan['from'], $plan['args'])->fetchColumn();
+            $result['total'] = $total;
+            if (($input['countOnly'] ?? false) === true) {$db->commit(); return $result;}
+            if ($total > CONTACT_BULK_ROWS_MAX) throw new ContactSqlProtected('Export limité à '.contact_bulk_fmt(CONTACT_BULK_ROWS_MAX).' fiches ('.contact_bulk_fmt($total).' dans la liste). Réduisez la liste.');
+        }
+        $rows = contact_lifecycle_statement($db, 'SELECT c.ordinal,c.payload'.$plan['from'].' AND c.ordinal>? ORDER BY c.ordinal LIMIT '.CONTACT_BULK_ROWS_PAGE,
+            array_merge($plan['args'], [$after]))->fetchAll(PDO::FETCH_ASSOC);
+        $wanted = array_flip(array_unique(array_merge($fields, ['id'])));
+        $out = [];
+        foreach ($rows as $row) {
+            $contact = json_decode($row['payload'], false, 512, JSON_THROW_ON_ERROR);
+            $subset = new stdClass();
+            if ($contact instanceof stdClass) foreach ($contact as $key => $value) if (isset($wanted[$key])) $subset->$key = $value;
+            $out[] = ['ordinal' => (string)$row['ordinal'], 'contact' => $subset];
+        }
+        $db->commit();
+        return $result + ['rows' => $out, 'next' => count($rows) === CONTACT_BULK_ROWS_PAGE ? (string)end($rows)['ordinal'] : null];
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        throw $e;
+    }
+}
+
 function contact_bulk_dispatch(PDO $db, array $input, array $actor): array
 {
     if (function_exists('set_time_limit')) @set_time_limit(300);
     switch ($input['action'] ?? '') {
         case 'bulk-retire': return contact_bulk_retire($db, $input, $actor);
         case 'bulk-list': return contact_bulk_list($db, $input, $actor);
+        case 'bulk-rows': return contact_bulk_rows($db, $input, $actor);
         case 'bulk-keywords': return contact_bulk_keywords($db, $input, $actor);
         case 'repair-scan': return contact_bulk_repair_scan($db, $input, $actor);
         case 'repair-candidates': return contact_bulk_repair_candidates($db, $input, $actor);

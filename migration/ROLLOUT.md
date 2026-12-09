@@ -418,3 +418,16 @@ reçoit pas de note. Les courriers spéciaux, modèles Word et relations passent
 par `metadata-changes` ; les dossiers décès n'y sont acceptés que pour le
 renommage d'une relation ou la réaffectation d'un modèle supprimé, tout le
 reste passe par `death-entity`.
+
+## Exports Excel et listes figées en mode SQL
+
+Les exports d'une liste enregistrée (par adresse, par mot-clé en plusieurs
+onglets, par personne avec civilité M./Mme) lisent les membres par pages de
+5 000 via `bulk-rows`, avec seulement les champs utiles, et s'arrêtent si une
+définition de liste change pendant la lecture. La limite passe de 10 000 à
+300 000 fiches. Les répétitions entre listes fusionnées sont comptées côté
+serveur (`countOnly`). « Figer » crée côté serveur une liste `isSnapshot` à
+partir des membres actuels (50 000 au plus, identifiants uniques seulement,
+confirmation si des doublons historiques sont écartés). L'ajout à une liste
+depuis la fiche contact enregistre l'identifiant unique de la fiche.
+L'ancienne action `list-export-rows` est supprimée.

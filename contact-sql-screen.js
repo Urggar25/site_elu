@@ -39,7 +39,7 @@ function sqlScreenRow(row) {
   // The ordinal is only a selection key in this frozen working database; never write it into a business reference.
   const contact=synchronizeContactIdentity({...row.contact});
   synchronizeDeathKeyword(contact);
-  return {...contact,id:"sql-row:"+row.ordinal,sqlHistoricalId:row.historicalId,sqlOrdinal:String(row.ordinal),sqlRevision:String(row.revision)};
+  return {...contact,id:"sql-row:"+row.ordinal,sqlHistoricalId:row.historicalId,sqlLinkId:row.linkId||"",sqlOrdinal:String(row.ordinal),sqlRevision:String(row.revision)};
 }
 function sqlScreenCurrentPayload(filters=contactSearchFilters()) {
   const payload=sqlScreenFilterPayload(filters);
@@ -557,4 +557,46 @@ async function sqlScreenLetterMark(collection,item,relativeId,event,note,label) 
   }catch(error){
     await loadAdminStateFromApi();showToast(error.message||"Enregistrement impossible.");return false;
   }
+}
+const sqlExportIdentityFields=["firstName","prenom","lastName","nom","usageName","nomDusage","birthName","nomDeNaissance","birthDate","dateNaissance","dateDeNaissance"];
+const sqlExportAddressFields=["gender","genre","streetNumber","streetNameFull","streetName","postalCode","city","mobile","phone","email","keywords","tags"];
+/** Members of a saved list, read by pages from the server with only the fields an export needs. */
+async function sqlScreenSavedListContacts(id,fields) {
+  const wanted=[...new Set([...sqlExportIdentityFields,...sqlExportAddressFields,...fields])].filter(f=>/^[A-Za-z][A-Za-z0-9_]{0,100}$/.test(f)).slice(0,200);
+  const contacts=[];let after="0",version="",total=0;
+  try{
+    for(let step=0;step<1000;step++){
+      const data=await sqlScreenBulk({action:"bulk-rows",id,fields:wanted,after},false);
+      if(after==="0"){total=Number(data.total)||0;version=String(data.version||"");}
+      else if(String(data.version||"")!==version)throw new Error("Les listes ont été modifiées pendant l’export : recommencez.");
+      for(const row of data.rows||[]){
+        const contact=synchronizeContactIdentity({...row.contact});
+        synchronizeDeathKeyword(contact);
+        contacts.push({...contact,id:"sql-row:"+row.ordinal});
+      }
+      if(total>5000)showToast("Lecture de la liste : "+contacts.length+" / "+total+"…");
+      if(!data.next)break;
+      after=data.next;
+    }
+    if(contacts.length!==total)throw new Error("Export incomplet : la liste a changé pendant la lecture, recommencez.");
+    return {contacts,error:""};
+  }catch(error){return {contacts:[],error:error.message||"Lecture de la liste impossible."};}
+}
+/** Number of members of a saved list, without reading them. */
+async function sqlScreenSavedListCount(id) {
+  const data=await sqlScreenBulk({action:"bulk-rows",id,fields:["id"],after:"0",countOnly:true},false);
+  return Number(data.total)||0;
+}
+/** Frozen copy of a saved list, built on the server from its current members. */
+async function sqlScreenFreezeList(id,name) {
+  const scope={filters:{savedListId:id,includeDeceased:true}};
+  try{
+    let data=await sqlScreenBulk({action:"bulk-list",scope,name,snapshot:true});
+    if(data.needsConfirmation){
+      if(!confirm(data.skipped+" fiche(s) sur "+data.total+" n’ont pas d’identifiant unique (doublons historiques) et ne peuvent pas être figées. Créer la liste sans elles ?"))return;
+      data=await sqlScreenBulk({action:"bulk-list",scope,name,snapshot:true,allowPartial:true});
+    }
+    await sqlScreenAfterBulk();
+    showToast(data.replayed?"Liste déjà créée.":data.members+" contacts figés dans une nouvelle liste"+(data.skipped?" ; "+data.skipped+" fiche(s) sans identifiant unique ignorée(s).":"."));
+  }catch(error){showToast(error.message);await loadAdminStateFromApi();}
 }

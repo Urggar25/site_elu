@@ -256,6 +256,19 @@ bulk_assert($mail['members'] === 2 && array_column($mail['recipients'], 'email')
 bulk_assert(contact_mail_recipients($db, $meta(), 'M1', ['zoe@example.test' => true], $optedIn)['recipients'] === [], 'Désinscription respectée');
 bulk_throws(fn() => contact_mail_recipients($db, $meta(), 'absente', [], $optedIn), InvalidArgumentException::class, 'Liste inconnue refusée');
 
+// Excel exports and frozen lists: members by pages, only the requested fields.
+$page = contact_bulk_dispatch($db, ['action' => 'bulk-rows', 'id' => 'M1', 'fields' => ['email'], 'after' => '0'], $moderator);
+bulk_assert($page['total'] === 3 && $page['next'] === null && array_column($page['rows'], 'ordinal') === ['2', '4', '5'], 'Membres exportés, décédé compris');
+bulk_assert($page['rows'][0]['contact']->email === 'zoe@example.test' && $page['rows'][0]['contact']->id === 'C2' && !property_exists($page['rows'][0]['contact'], 'keywords'), 'Seuls les champs demandés');
+$count = contact_bulk_dispatch($db, ['action' => 'bulk-rows', 'id' => 'M1', 'fields' => ['id'], 'after' => '0', 'countOnly' => true], $moderator);
+bulk_assert($count['total'] === 3 && !isset($count['rows']), 'Comptage seul');
+bulk_assert(contact_bulk_dispatch($db, ['action' => 'bulk-rows', 'id' => 'M1', 'fields' => ['email'], 'after' => '4'], $moderator)['rows'][0]['ordinal'] === '5', 'Page suivante');
+bulk_throws(fn() => contact_bulk_dispatch($db, ['action' => 'bulk-rows', 'id' => 'M1', 'fields' => ['a-b'], 'after' => '0'], $moderator), InvalidArgumentException::class, 'Champ invalide refusé');
+$frozen = contact_bulk_dispatch($db, ['action' => 'bulk-list', 'receipt' => $receipt(), 'name' => 'Mail — figée', 'snapshot' => true, 'scope' => ['filters' => ['savedListId' => 'M1', 'includeDeceased' => true]]], $moderator);
+$snapshot = $meta()['savedContactSearches'][0];
+bulk_assert($frozen['created'] === true && $snapshot['isSnapshot'] === true && $snapshot['snapshotIds'] === ['C2', 'C4', 'C5'] && !isset($snapshot['listType']), 'Liste figée');
+bulk_assert(contact_bulk_dispatch($db, ['action' => 'bulk-rows', 'id' => $frozen['id'], 'fields' => ['email'], 'after' => '0', 'countOnly' => true], $moderator)['total'] === 3, 'Liste figée relue');
+
 // Institutions: directory, mayor change, deputies import, reorganisation.
 $inst = static fn(array $input, array $who) => contact_inst_dispatch($db, $input, $who);
 $institution = static function(string $id) use ($meta): ?array {foreach ($meta()['institutions'] as $i) if ($i['id'] === $id) return $i; return null;};
