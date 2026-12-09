@@ -2,7 +2,7 @@ const STORAGE_KEY = "emeric-salmon-site-v3";
 const SESSION_KEY = "emeric-salmon-current-user";
 const ADMIN_STORAGE_KEY = "emeric-salmon-admin-v2";
 const LEGACY_STORAGE_KEYS = ["emeric-sallmon-site-v3", "emeric-salmon-site-v2", "emeric-salmon-admin-v1"];
-const ASSET_VERSION = "20261209-sql-screen-v2";
+const ASSET_VERSION = "20261209-sql-screen-v3";
 const API_BASE = "api";
 const EVENT_PHOTO_FOLDER_ID = "photos-evenements";
 const IS_LOCAL_MODE = ["localhost", "127.0.0.1", ""].includes(window.location.hostname) || window.location.protocol === "file:";
@@ -749,6 +749,7 @@ function searchCalendarAttendance(input) {
   const item = (adminState.calendarEvents || []).find((entry) => entry.id === section.dataset.calendarAttendance);
   if (!item) return;
   const excluded = calendarAttendanceEntries(item, section.dataset.attendanceDay).map((row) => row.contactId);
+  if(sqlContactScreen.active)return sqlScreenBusinessSearch(input,results,excluded,"attendance");
   const matches = searchContacts(query, { limit: 12, excludeIds: excluded });
   results.innerHTML = matches.length ? matches.map((contact) => `<button type="button" data-attendance-add="${attr(contact.id)}"><strong>${text(contactDisplayName(contact))}</strong><small>${text([contact.city, contact.mobile, contact.email].filter(Boolean).join(" · "))}</small></button>`).join("") : "<small>Aucun contact disponible.</small>";
 }
@@ -2552,7 +2553,7 @@ function renderAdmin() {
   mountDocumentPdfPreview();
   mountSpreadsheetEditor();
   sqlScreenRememberForm();
-  if(sqlContactScreen.active&&activeAdminSection==="death")document.querySelectorAll("[data-contact-picker]").forEach(root=>sqlScreenPicker(root.dataset.contactPicker,root));
+  if(sqlContactScreen.active){document.querySelectorAll("[data-contact-picker]").forEach(root=>sqlScreenPicker(root.dataset.contactPicker,root));const search=document.querySelector("[data-campaign-major-search]");if(search&&search.value.trim().length>=2){const entry=campaignMajorEventRecord(selectedCampaignMajorEventId),results=document.querySelector("[data-campaign-major-results]");if(entry&&results)sqlScreenBusinessSearch(search,results,(entry.participants||[]).map(row=>row.contactId),"campaign");}}
   if (activeAdminSection === "saved-contact-searches" && !sqlContactScreen.active) {
     hydrateSavedContactStats(document.querySelector("#admin-view .saved-contact-searches"));
     refreshSavedListBuilder(document.querySelector("[data-saved-list-builder]"));
@@ -2566,6 +2567,7 @@ function renderAdmin() {
 function renderAdminView() {
   if (!adminApiLoaded) return renderAdminDatabaseRequired();
   if(sqlContactScreen.active&&!sqlScreenSectionAllowed(activeAdminSection))return `<section class="admin-panel"><h2>Parcours SQL non raccordé</h2><p>Cette rubrique ne peut pas écrire dans le JSON pendant la recette.</p><button class="secondary-action" data-admin-section="contacts">Retour aux contacts</button></section>`;
+  if(sqlContactScreen.active&&["calendar","campaign-events","permanence","team"].includes(activeAdminSection)&&!sqlScreenEnsureDeathRefs())return `<section class="admin-panel"><h2>Références contacts SQL</h2><p>${text(sqlContactScreen.refsError||"Chargement des références…")}</p>${sqlContactScreen.refsError?`<button type="button" class="secondary-action" data-sql-death-retry>Réessayer</button>`:""}</section>`;
   if (activeAdminSection === "dashboard") return renderDashboard();
   if (activeAdminSection === "team") return renderTeam();
   if (activeAdminSection === "permanence") return renderPermanence();
@@ -2732,7 +2734,7 @@ function taskIsUrgent(task) {
 function renderTimelineTask(task) {
   const mine = task.assignedTo === currentUserId;
   const done = task.status === "termine";
-  return `<article class="timeline-task ${mine ? "is-mine" : ""} ${done ? "is-done" : ""}"><i aria-hidden="true"></i><form data-task-update="${attr(task.id)}"><header><label class="task-complete"><input type="checkbox" data-team-task-toggle="${attr(task.id)}" ${done ? "checked" : ""} /><span></span></label><div><input class="timeline-title" name="title" value="${attr(task.title)}" required /><small>${text(task.createdAt ? formatDate(task.createdAt.slice(0, 10)) : "")}</small></div>${taskIsUrgent(task) ? `<mark class="urgent-flag">! Urgent</mark>` : ""}</header><textarea name="description" placeholder="Description de la tache">${text(task.description || "")}</textarea><div class="timeline-fields"><label>Attribue a<select name="assignedTo"><option value="">Non assigne</option>${userOptions(task.assignedTo)}</select></label><label>Echeance<input name="dueDate" type="date" value="${attr(task.dueDate || "")}" /></label><label>Citoyen<select name="linkedContactId"><option value="">Aucun</option>${adminState.localContacts.map((contact) => `<option value="${attr(contact.id)}" ${contact.id === task.linkedContactId ? "selected" : ""}>${text(contactDisplayName(contact))}</option>`).join("")}</select></label></div><input type="hidden" name="folderId" value="${attr(task.folderId)}" /><input type="hidden" name="status" value="${attr(task.status)}" /><input type="hidden" name="type" value="${attr(task.type)}" /><input type="hidden" name="priority" value="${attr(task.priority)}" /><input type="hidden" name="linkedRequestId" value="${attr(task.linkedRequestId || "")}" /><label class="task-files">Fichiers<input type="file" multiple data-task-files="${attr(task.id)}" /></label><div class="task-file-list">${(task.attachments || []).map((file) => `<span>${localIcon("file")} ${text(file.name)} <button type="button" data-task-file-delete="${attr(task.id)}" data-file-id="${attr(file.id)}">×</button></span>`).join("")}</div><footer><span>${text(userNameById(task.assignedTo) || "Non assigne")}</span><button class="secondary-action compact" type="submit">Enregistrer</button></footer></form></article>`;
+  return `<article class="timeline-task ${mine ? "is-mine" : ""} ${done ? "is-done" : ""}"><i aria-hidden="true"></i><form data-task-update="${attr(task.id)}"><header><label class="task-complete"><input type="checkbox" data-team-task-toggle="${attr(task.id)}" ${done ? "checked" : ""} /><span></span></label><div><input class="timeline-title" name="title" value="${attr(task.title)}" required /><small>${text(task.createdAt ? formatDate(task.createdAt.slice(0, 10)) : "")}</small></div>${taskIsUrgent(task) ? `<mark class="urgent-flag">! Urgent</mark>` : ""}</header><textarea name="description" placeholder="Description de la tache">${text(task.description || "")}</textarea><div class="timeline-fields"><label>Attribue a<select name="assignedTo"><option value="">Non assigne</option>${userOptions(task.assignedTo)}</select></label><label>Echeance<input name="dueDate" type="date" value="${attr(task.dueDate || "")}" /></label>${sqlContactScreen.active?renderContactSearchPicker({key:"task-"+task.id,name:"linkedContactId",selected:task.linkedContactId,label:"Citoyen",searchMode:"default"}):`<label>Citoyen<select name="linkedContactId"><option value="">Aucun</option>${adminState.localContacts.map((contact) => `<option value="${attr(contact.id)}" ${contact.id === task.linkedContactId ? "selected" : ""}>${text(contactDisplayName(contact))}</option>`).join("")}</select></label>`}</div><input type="hidden" name="folderId" value="${attr(task.folderId)}" /><input type="hidden" name="status" value="${attr(task.status)}" /><input type="hidden" name="type" value="${attr(task.type)}" /><input type="hidden" name="priority" value="${attr(task.priority)}" /><input type="hidden" name="linkedRequestId" value="${attr(task.linkedRequestId || "")}" /><label class="task-files">Fichiers<input type="file" multiple data-task-files="${attr(task.id)}" /></label><div class="task-file-list">${(task.attachments || []).map((file) => `<span>${localIcon("file")} ${text(file.name)} <button type="button" data-task-file-delete="${attr(task.id)}" data-file-id="${attr(file.id)}">×</button></span>`).join("")}</div><footer><span>${text(userNameById(task.assignedTo) || "Non assigne")}</span><button class="secondary-action compact" type="submit">Enregistrer</button></footer></form></article>`;
 }
 
 function renderTaskCard(task) {
@@ -4527,7 +4529,7 @@ function calendarDraftEvent() {
 
 
 function calendarLinkedContactIds(item = {}) {
-  return [...new Set((item.contactIds || []).filter((id) => contactById(id)))];
+  return [...new Set((item.contactIds || []).filter(id=>sqlContactScreen.active?Boolean(id):contactById(id)))];
 }
 function calendarContactChannels(contact = {}) {
   const contacts = [
@@ -4554,7 +4556,7 @@ function calendarContactChannels(contact = {}) {
 function calendarLinkedContactMarkup(ids) {
   return ids.map((id) => {
     const contact = contactById(id);
-    if (!contact) return "";
+    if (!contact) return sqlContactScreen.active?`<div class="calendar-contact-chip"><span>Référence indisponible (${text(id)})</span><input type="hidden" name="contactIds" value="${attr(id)}" /><button type="button" data-calendar-unlink-contact="${attr(id)}">×</button></div>`:"";
     const channels = calendarContactChannels(contact);
     return `<div class="calendar-contact-chip">
       <div class="calendar-contact-info">
@@ -4571,6 +4573,7 @@ function updateCalendarContactSearch(form) {
   const results = form?.querySelector("[data-calendar-contact-results]");
   if (!input || !results) return;
   const selected = [...form.querySelectorAll('[name="contactIds"]')].map((element) => element.value);
+  if(sqlContactScreen.active)return sqlScreenBusinessSearch(input,results,selected,"calendar");
   const matches = searchContacts(input.value, { limit: 12, excludeIds: selected });
   results.innerHTML = input.value.trim().length < 2 ? '<small>Saisissez au moins deux caractères pour rechercher un contact.</small>' :
     matches.length ? matches.map((contact) => `<button type="button" data-calendar-add-contact="${attr(contact.id)}" class="calendar-contact-result"><strong>${text(contactDisplayName(contact))}</strong><small>${text([contact.city, contact.email, contact.organization].filter(Boolean).join(" · "))}</small></button>`).join("") :
@@ -4767,7 +4770,7 @@ function saveCalendarEvent(form) {
     categoryId: (adminState.calendarEventCategories || []).some((category) => category.id === data.get("categoryId")) ? String(data.get("categoryId")) : "",
     recurrence: ["weekly", "monthly", "yearly"].includes(data.get("recurrence")) ? data.get("recurrence") : "none",
     recurrenceUntil: ["weekly", "monthly", "yearly"].includes(data.get("recurrence")) ? String(data.get("recurrenceUntil") || "") : "",
-    contactIds: [...new Set(data.getAll("contactIds").map(String).filter((id) => contactById(id)))],
+    contactIds: [...new Set(data.getAll("contactIds").map(String).filter((id) => contactById(id)||(sqlContactScreen.active&&(previous?.contactIds||[]).includes(id))))],
     assignedUserIds: [...new Set(data.getAll("assignedUserIds").map(String).filter(Boolean))].filter((id) => calendarTeamMembers().some((member) => member.id === id) || (previous?.assignedUserIds || []).includes(id)),
     campaignEventId: previous?.campaignEventId || "",
     attendanceByDate: previous?.attendanceByDate || {},
@@ -9346,6 +9349,7 @@ document.addEventListener("click", async (event) => {
   }
   const campaignMajorContact = event.target.closest("[data-campaign-major-contact]");
   if (campaignMajorContact) {
+    if(sqlContactScreen.active){sqlScreenOpenReference(campaignMajorContact.dataset.campaignMajorContact);return;}
     if (!contactById(campaignMajorContact.dataset.campaignMajorContact)) return;
     selectedContactId = campaignMajorContact.dataset.campaignMajorContact;
     adminFilters.contacts = {perPage:contactSearchFilters().perPage,page:1};
@@ -10423,7 +10427,8 @@ document.addEventListener("input", (event) => {
     campaignMajorEventSearchText = event.target.value;
     const entry = campaignMajorEventRecord(selectedCampaignMajorEventId);
     const results = event.target.closest("[data-campaign-major-attendance]")?.querySelector("[data-campaign-major-results]");
-    if (entry && results) results.innerHTML = renderCampaignMajorContactResults(entry, campaignMajorEventSearchText);
+    if(entry&&results&&sqlContactScreen.active)sqlScreenBusinessSearch(event.target,results,(entry.participants||[]).map(row=>row.contactId),"campaign");
+    else if (entry && results) results.innerHTML = renderCampaignMajorContactResults(entry, campaignMajorEventSearchText);
     return;
   }
   if (event.target.matches("[data-attendance-search]")) { searchCalendarAttendance(event.target); return; }
