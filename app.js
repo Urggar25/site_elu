@@ -2,7 +2,7 @@ const STORAGE_KEY = "emeric-salmon-site-v3";
 const SESSION_KEY = "emeric-salmon-current-user";
 const ADMIN_STORAGE_KEY = "emeric-salmon-admin-v2";
 const LEGACY_STORAGE_KEYS = ["emeric-sallmon-site-v3", "emeric-salmon-site-v2", "emeric-salmon-admin-v1"];
-const ASSET_VERSION = "20261209-sql-exports-v1";
+const ASSET_VERSION = "20261209-sql-screens-v1";
 const API_BASE = "api";
 const EVENT_PHOTO_FOLDER_ID = "photos-evenements";
 const IS_LOCAL_MODE = ["localhost", "127.0.0.1", ""].includes(window.location.hostname) || window.location.protocol === "file:";
@@ -2567,7 +2567,7 @@ function renderAdmin() {
 function renderAdminView() {
   if (!adminApiLoaded) return renderAdminDatabaseRequired();
   if(sqlContactScreen.active&&!sqlScreenSectionAllowed(activeAdminSection))return `<section class="admin-panel"><h2>Parcours SQL non raccordé</h2><p>Cette rubrique ne peut pas écrire dans le JSON pendant la recette.</p><button class="secondary-action" data-admin-section="contacts">Retour aux contacts</button></section>`;
-  if(sqlContactScreen.active&&["calendar","campaign-events","permanence","team","saved-contact-searches"].includes(activeAdminSection)&&!sqlScreenEnsureDeathRefs())return `<section class="admin-panel"><h2>Références contacts SQL</h2><p>${text(sqlContactScreen.refsError||"Chargement des références…")}</p>${sqlContactScreen.refsError?`<button type="button" class="secondary-action" data-sql-death-retry>Réessayer</button>`:""}</section>`;
+  if(sqlContactScreen.active&&["calendar","campaign-events","permanence","team","saved-contact-searches","dashboard","trombinoscope"].includes(activeAdminSection)&&!sqlScreenEnsureDeathRefs())return `<section class="admin-panel"><h2>Références contacts SQL</h2><p>${text(sqlContactScreen.refsError||"Chargement des références…")}</p>${sqlContactScreen.refsError?`<button type="button" class="secondary-action" data-sql-death-retry>Réessayer</button>`:""}</section>`;
   if (activeAdminSection === "dashboard") return renderDashboard();
   if (activeAdminSection === "team") return renderTeam();
   if (activeAdminSection === "permanence") return renderPermanence();
@@ -4970,6 +4970,7 @@ function refreshTrombinoscopeContactSearch(root) {
   const target = root.querySelector("[data-trombi-contact-results]");
   if (!target) return;
   if (!hasQuery) { target.innerHTML = `<p>Saisissez au moins un critère pour rechercher une fiche.</p>`; return; }
+  if (sqlContactScreen.active) { sqlScreenTrombiSearch(root, fields); return; }
   const contacts = adminState.localContacts.filter((contact) => Object.entries(fields).every(([field, value]) => !value || normalizeName(contact[field] || "").includes(value))).slice(0, 30);
   const selectedId = root.closest("form")?.elements.linkedContactId?.value || "";
   target.innerHTML = renderTrombinoscopeContactResults(contacts, selectedId);
@@ -5808,8 +5809,31 @@ function campaignContactCommuneKey(contact, index) {
   return matches?.size === 1 ? [...matches][0] : "";
 }
 
+let sqlTerrainEntries = [];
 function campaignContactStats(features) {
   const index = campaignCommuneIndex(features);
+  if (sqlContactScreen.active) {
+    // SQL: contacts arrive counted by exact commune text and manual attribution; the same rules apply per group.
+    const terrain = sqlContactScreen.terrain;
+    if (!terrain || (terrain.version !== adminStateVersion && !terrain.loading)) sqlScreenTerrainGroups();
+    const entries = new Map();
+    for (const group of terrain?.groups || []) {
+      const key = normalizeName(group.city) + "|" + group.commune;
+      const entry = entries.get(key) || { label: group.city, commune: group.commune, cities: [], count: 0 };
+      entry.cities.push(group.city); entry.count += group.count;
+      entries.set(key, entry);
+    }
+    const counts = new Map(), unresolved = [], manual = [];
+    let excluded = 0, matched = 0, unresolvedCount = 0;
+    sqlTerrainEntries = [...entries.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, "fr"));
+    sqlTerrainEntries.forEach((entry, position) => {
+      entry.id = "sqlgroup:" + position;
+      const key = campaignContactCommuneKey({ city: entry.label, campaignMapCommune: entry.commune || undefined }, index);
+      if (key) { counts.set(key, (counts.get(key) || 0) + entry.count); matched += entry.count; if (entry.commune) manual.push(entry); }
+      else { if (entry.commune === "__NONE__") excluded += entry.count; unresolved.push(entry); unresolvedCount += entry.count; }
+    });
+    return { index, counts, unresolved, manual, excluded, matched, sql: true, unresolvedCount, loading: !terrain || terrain.loading, error: terrain?.error || "" };
+  }
   const counts = new Map();
   const unresolved = [];
   const manual = [];
@@ -5835,6 +5859,15 @@ function campaignCountColor(count, max) {
 }
 
 async function assignCampaignContactCommune(contactId, commune) {
+  if (sqlContactScreen.active) {
+    const entry = sqlTerrainEntries.find((item) => item.id === contactId);
+    if (!entry || !entry.label) return;
+    const index = campaignCommuneIndex(campaignFeatures());
+    const name = ["__NONE__", "__AUTO__"].includes(commune) ? commune : index.names.get(normalizeName(commune));
+    if (!name) { showToast("Choisissez une commune présente dans le GeoJSON."); return; }
+    await sqlScreenTerrainAssign(entry, name);
+    return;
+  }
   const contact = adminState.localContacts.find((item) => item.id === contactId);
   if (!contact) return;
   const index = campaignCommuneIndex(campaignFeatures());
@@ -5904,7 +5937,22 @@ function renderCampaignSelection(features, stats = campaignContactStats(features
   </section>`;
 }
 
+function renderCampaignUnmatchedSql(stats) {
+  const entries = [...stats.unresolved, ...stats.manual];
+  const pages = Math.max(1, Math.ceil(entries.length / 20));
+  campaignUnmatchedPage = Math.min(Math.max(1, campaignUnmatchedPage), pages);
+  const page = entries.slice((campaignUnmatchedPage - 1) * 20, campaignUnmatchedPage * 20);
+  const names = [...stats.index.names.values()].sort((a, b) => a.localeCompare(b, "fr"));
+  const status = stats.error ? `<p role="alert">${text(stats.error)}</p>` : stats.loading ? `<p role="status">Comptage des contacts par commune…</p>` : "";
+  return `<section class="campaign-control-panel campaign-unmatched"><header><h3>Communes à attribuer et corriger</h3><span>${stats.unresolvedCount - stats.excluded} contact(s) à traiter · ${stats.manual.length} attribution(s) manuelle(s)</span></header>${status}<p>Une attribution ou exclusion s'applique à tous les contacts ayant le même nom de commune. Les contacts sans commune renseignée se corrigent depuis leur fiche.</p>
+    <datalist id="campaign-commune-options">${names.map((name) => `<option value="${attr(name)}"></option>`).join("")}</datalist>
+    <div class="campaign-unmatched-list">${page.map((entry) => `<article><div><strong>${text(entry.label || "Commune non renseignée")}</strong><small>${entry.count} contact(s)${entry.commune === "__NONE__" ? " · Non affiché sur la carte" : entry.commune ? ` · Attribué à ${text(entry.commune)}` : ""}</small></div>${entry.label ? `<form data-campaign-contact-map="${attr(entry.id)}"><input name="commune" list="campaign-commune-options" value="${attr(entry.commune && entry.commune !== "__NONE__" ? entry.commune : "")}" placeholder="Commune du GeoJSON" aria-label="Commune du GeoJSON pour ${attr(entry.label)}" /><button class="secondary-action compact" type="submit">Attribuer</button><button class="secondary-action compact" type="button" data-campaign-contact-exclude="${attr(entry.id)}">Sans commune</button>${entry.commune ? `<button class="secondary-action compact" type="button" data-campaign-contact-auto="${attr(entry.id)}">Automatique</button>` : ""}</form>` : ""}</article>`).join("") || (stats.loading ? "" : `<p class="empty-state">Tous les contacts ont une commune reconnue par le GeoJSON.</p>`)}</div>
+    ${pages > 1 ? `<div class="campaign-unmatched-pages"><button class="secondary-action compact" type="button" data-campaign-unmatched-page="${campaignUnmatchedPage - 1}" ${campaignUnmatchedPage === 1 ? "disabled" : ""}>Précédent</button><span>Page ${campaignUnmatchedPage} / ${pages}</span><button class="secondary-action compact" type="button" data-campaign-unmatched-page="${campaignUnmatchedPage + 1}" ${campaignUnmatchedPage === pages ? "disabled" : ""}>Suivant</button></div>` : ""}
+  </section>`;
+}
+
 function renderCampaignUnmatched(stats) {
+  if (stats.sql) return renderCampaignUnmatchedSql(stats);
   const contacts = [...stats.unresolved, ...stats.manual];
   const pages = Math.max(1, Math.ceil(contacts.length / 20));
   campaignUnmatchedPage = Math.min(Math.max(1, campaignUnmatchedPage), pages);
@@ -5933,7 +5981,7 @@ function renderCampaignTerrain() {
     <div class="campaign-workspace">
       <main class="campaign-map-panel"><header><div><strong>${text(campaign.fileName || "Carte GeoJSON")}</strong><span>${features.length} élément(s) · ${assignedCount} avec filtre(s) · ${communeCount} commune(s) affichée(s)</span></div><p>Cliquez sur la carte pour ajouter ou retirer des éléments de la sélection.</p></header><form class="campaign-search" data-campaign-search><label>Rechercher une commune exacte<input name="commune" type="search" list="campaign-search-options" value="${attr(campaignSearchQuery)}" placeholder="Ex. Magny" autocomplete="off" /></label><datalist id="campaign-search-options">${[...stats.index.names.values()].sort((a, b) => a.localeCompare(b, "fr")).map((name) => `<option value="${attr(name)}"></option>`).join("")}</datalist><button class="primary-action compact" type="submit">Trouver</button><button class="secondary-action compact" type="button" data-campaign-search-clear>Effacer</button></form><p class="campaign-search-status" role="status">${text(searchStatus)}</p>${renderCampaignMap(features, stats)}<div id="campaign-map-tooltip" class="campaign-map-tooltip" role="tooltip" hidden></div></main>
       <aside class="campaign-controls">
-        <section class="campaign-control-panel campaign-count-controls"><header><h3>Inscrits par commune</h3></header><p>${stats.matched} contact(s) rapproché(s) d'une commune · ${stats.unresolved.length - stats.excluded} à attribuer · ${stats.excluded} sans commune sur la carte.</p><label class="campaign-toggle"><input type="checkbox" data-campaign-gradient ${campaignGradientEnabled ? "checked" : ""} /> Dégradé blanc–bleu et nombre exact d'inscrits au survol</label><small>Le dégradé remplace temporairement les hachures de terrain. Survolez une commune pour voir son total précis ; sur mobile, touchez-la.</small><div class="campaign-count-range"><label class="campaign-toggle"><input type="checkbox" data-campaign-min-enabled ${campaignCountFilters.minEnabled ? "checked" : ""} /> Minimum</label><input type="number" min="0" step="1" value="${campaignCountFilters.min}" data-campaign-min aria-label="Nombre minimum d'inscrits" ${campaignCountFilters.minEnabled ? "" : "disabled"} /><label class="campaign-toggle"><input type="checkbox" data-campaign-max-enabled ${campaignCountFilters.maxEnabled ? "checked" : ""} /> Maximum</label><input type="number" min="0" step="1" value="${campaignCountFilters.max}" data-campaign-max aria-label="Nombre maximum d'inscrits" ${campaignCountFilters.maxEnabled ? "" : "disabled"} /></div>${campaignGradientEnabled ? `<div class="campaign-count-legend"><span>0</span><i></i><span>${Math.max(0, ...stats.counts.values())}</span></div>` : ""}</section>
+        <section class="campaign-control-panel campaign-count-controls"><header><h3>Inscrits par commune</h3></header><p>${stats.matched} contact(s) rapproché(s) d'une commune · ${(stats.sql ? stats.unresolvedCount : stats.unresolved.length) - stats.excluded} à attribuer · ${stats.excluded} sans commune sur la carte.</p><label class="campaign-toggle"><input type="checkbox" data-campaign-gradient ${campaignGradientEnabled ? "checked" : ""} /> Dégradé blanc–bleu et nombre exact d'inscrits au survol</label><small>Le dégradé remplace temporairement les hachures de terrain. Survolez une commune pour voir son total précis ; sur mobile, touchez-la.</small><div class="campaign-count-range"><label class="campaign-toggle"><input type="checkbox" data-campaign-min-enabled ${campaignCountFilters.minEnabled ? "checked" : ""} /> Minimum</label><input type="number" min="0" step="1" value="${campaignCountFilters.min}" data-campaign-min aria-label="Nombre minimum d'inscrits" ${campaignCountFilters.minEnabled ? "" : "disabled"} /><label class="campaign-toggle"><input type="checkbox" data-campaign-max-enabled ${campaignCountFilters.maxEnabled ? "checked" : ""} /> Maximum</label><input type="number" min="0" step="1" value="${campaignCountFilters.max}" data-campaign-max aria-label="Nombre maximum d'inscrits" ${campaignCountFilters.maxEnabled ? "" : "disabled"} /></div>${campaignGradientEnabled ? `<div class="campaign-count-legend"><span>0</span><i></i><span>${Math.max(0, ...stats.counts.values())}</span></div>` : ""}</section>
         <section class="campaign-control-panel"><header><h3>Filtres de terrain</h3></header><div class="campaign-filter-list">${campaignFilterDefinitions().map((filter) => `<label class="campaign-filter campaign-filter-${attr(filter.id)}"><input type="checkbox" data-campaign-filter="${attr(filter.id)}" ${selectedCampaignFilters.has(filter.id) ? "checked" : ""} /><span class="campaign-filter-swatch"></span><strong>${text(filter.label)}</strong><small>${text(filter.description)}</small></label>`).join("")}</div><div class="campaign-filter-actions"><button class="primary-action compact" type="button" data-campaign-apply ${selectedCampaignFeatureIds.size && selectedCampaignFilters.size ? "" : "disabled"}>Appliquer</button><button class="secondary-action compact" type="button" data-campaign-remove ${selectedCampaignFeatureIds.size && selectedCampaignFilters.size ? "" : "disabled"}>Retirer</button></div></section>
         ${renderCampaignSelection(features, stats)}
         <section class="campaign-control-panel campaign-legend"><h3>Legende</h3>${campaignFilterDefinitions().map((filter) => `<div><span class="campaign-legend-${attr(filter.id)}"></span><p><strong>${text(filter.label)}</strong><small>${text(filter.description)}</small></p></div>`).join("")}<p class="campaign-legend-note">Les couleurs et hachures se cumulent lorsqu'un element possede plusieurs filtres.</p></section>
@@ -6596,8 +6644,10 @@ function renderInternalSearch() {
   const q = adminFilters.global || "";
   const normalizedQuery = q ? normalizeName(q) : "";
   if (!normalizedQuery) return `<div class="admin-search-results">${empty("Saisissez une recherche.")}</div>`;
-  const groups = [["Taches", "tasks", filterTasks(adminState.teamTasks, { q })], ["Permanence", "permanence", adminState.permanenceRequests.filter((item) => normalizeName(Object.values(item).join(" ")).includes(normalizedQuery))], ["Modeles", "templates", adminState.templates.filter((item) => normalizeName(Object.values(item).join(" ")).includes(normalizedQuery))], ["Contacts", "contacts", adminState.localContacts.filter((item) => contactSearchText(item).includes(normalizedQuery))]];
-  return `<div class="admin-search-results">${groups.map(([label, section, items]) => `<section class="admin-panel"><h3>${text(label)}</h3>${items.slice(0, 8).map((item) => `<button type="button" data-admin-section="${attr(section)}"><strong>${text(item.title || contactDisplayName(item))}</strong><span>${text(item.status || item.category || item.city || "")}</span></button>`).join("") || empty("Aucun resultat.")}</section>`).join("")}</div>`;
+  const groups = [["Taches", "tasks", filterTasks(adminState.teamTasks, { q })], ["Permanence", "permanence", adminState.permanenceRequests.filter((item) => normalizeName(Object.values(item).join(" ")).includes(normalizedQuery))], ["Modeles", "templates", adminState.templates.filter((item) => normalizeName(Object.values(item).join(" ")).includes(normalizedQuery))], ["Contacts", "contacts", sqlContactScreen.active ? [] : adminState.localContacts.filter((item) => contactSearchText(item).includes(normalizedQuery))]];
+  // SQL: contacts are searched on the server from the contacts screen, with the same text.
+  if (sqlContactScreen.active) groups[3][2] = [{ title: "Rechercher « " + q + " » dans les contacts", sqlContactQuery: q }];
+  return `<div class="admin-search-results">${groups.map(([label, section, items]) => `<section class="admin-panel"><h3>${text(label)}</h3>${items.slice(0, 8).map((item) => `<button type="button" data-admin-section="${attr(section)}"${item.sqlContactQuery ? ` data-sql-contact-query="${attr(item.sqlContactQuery)}"` : ""}><strong>${text(item.title || contactDisplayName(item))}</strong><span>${text(item.status || item.category || item.city || "")}</span></button>`).join("") || empty("Aucun resultat.")}</section>`).join("")}</div>`;
 }
 
 function renderSimpleCollection(key, title, fields) {
@@ -9178,6 +9228,7 @@ document.addEventListener("click", async (event) => {
 
   const admin = event.target.closest("[data-admin-section]");
   if (admin && canModerate()) {
+    if (admin.dataset.sqlContactQuery) adminFilters.contacts = { ...(adminFilters.contacts || {}), q: admin.dataset.sqlContactQuery, page: 1 };
     activeAdminSection = admin.dataset.adminSection;
     renderAdmin();
     if (activeAdminSection === "mail-campaigns") loadMailCampaignOverview();

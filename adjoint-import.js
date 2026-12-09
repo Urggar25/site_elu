@@ -319,7 +319,7 @@
     for (let i = 0; i < items.length; i += 300) {
       message = "Recherche des fiches existantes : " + i + " / " + items.length + " communes…";
       if (isActive()) renderAdmin();
-      const data = await sqlScreenBulk({ action: "inst-officials", communes: items.slice(i, i + 300) }, false);
+      const data = await sqlInstitutionRequest({ action: "inst-officials", communes: items.slice(i, i + 300) }, false);
       (data.contacts || []).forEach((row) => found.set(row.ordinal, sqlInstitutionContact(row)));
     }
     sqlContacts = [...found.values()];

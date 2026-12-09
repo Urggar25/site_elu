@@ -1268,6 +1268,10 @@ if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true) {
             require_once __DIR__.'/contact_sql_bulk.php';
             json_response(['ok'=>true,'verified'=>true]+contact_bulk_dispatch($database,$input,$actor));
         }
+        if (preg_match('/^terrain-[a-z]+$/D',(string)($input['action'] ?? ''))) {
+            require_once __DIR__.'/contact_sql_terrain.php';
+            json_response(['ok'=>true,'verified'=>true]+contact_terrain_dispatch($database,$input,$actor));
+        }
         if (preg_match('/^letter-[a-z]+$/D',(string)($input['action'] ?? ''))) {
             require_once __DIR__.'/contact_sql_letters.php';
             json_response(['ok'=>true,'verified'=>true]+contact_letter_dispatch($database,$input,$actor));

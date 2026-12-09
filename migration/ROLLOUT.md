@@ -431,3 +431,18 @@ partir des membres actuels (50 000 au plus, identifiants uniques seulement,
 confirmation si des doublons historiques sont écartés). L'ajout à une liste
 depuis la fiche contact enregistre l'identifiant unique de la fiche.
 L'ancienne action `list-export-rows` est supprimée.
+
+## Autres écrans en mode SQL
+
+Tableau de bord, trombinoscope (recherche de fiche côté serveur), modèles,
+mots-clés, champs contact, carte de campagne, page d'accueil, actualités,
+photothèque, support, réseaux, carte GeoJSON et plugins sont ouverts en mode SQL.
+Leurs collections passent par `metadata-changes` (objets acceptés pour
+`campaign` et `photoLibrary`, liens du trombinoscope validés). La carte de
+campagne reçoit les contacts comptés par texte exact de commune et attribution
+(`terrain-groups`) ; « Attribuer », « Sans commune » et « Automatique »
+réécrivent toutes les fiches de la commune en une transaction journalisée,
+vérifiée contre l'effectif affiché (`terrain-assign`). Les contacts sans commune
+se corrigent depuis leur fiche. Supprimer un champ contact le retire des
+formulaires sans effacer les valeurs déjà saisies dans les fiches. La recherche
+interne renvoie vers l'écran contacts avec le texte cherché.

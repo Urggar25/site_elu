@@ -404,7 +404,7 @@ function sqlDirectory(current) {
   const key=current.id+"|"+adminStateVersion;
   if(sqlDir.key!==key&&!sqlDir.loading){
     sqlDir={key,loading:true,contacts:null,error:""};
-    sqlScreenBulk({action:"inst-directory",institutionId:current.id},false)
+    sqlInstitutionRequest({action:"inst-directory",institutionId:current.id},false)
       .then(data=>{if(sqlDir.key===key)sqlDir={key,loading:false,contacts:(data.contacts||[]).map(sqlInstitutionContact),error:""};})
       .catch(error=>{if(sqlDir.key===key)sqlDir={key,loading:false,contacts:null,error:error.message||"Chargement impossible."};})
       .finally(()=>{if(activeAdminSection==="institutions")renderAdmin();});
@@ -417,7 +417,7 @@ async function sqlAnalyze() {
   const records=new Map();let after="0",scanned=0;
   try{
     for(let step=0;step<100000;step++){
-      const data=await sqlScreenBulk({action:"inst-scan",after},false);
+      const data=await sqlInstitutionRequest({action:"inst-scan",after},false);
       if(data.people!=null)sqlPeople=Number(data.people)||0;
       (data.records||[]).forEach(row=>records.set(row.ordinal,sqlInstitutionContact(row)));
       scanned+=Number(data.scanned)||0;

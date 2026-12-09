@@ -51,6 +51,7 @@ require __DIR__.'/../api/contact_sql_excel.php';
 require __DIR__.'/../api/contact_sql_mail.php';
 require __DIR__.'/../api/contact_sql_institutions.php';
 require __DIR__.'/../api/contact_sql_letters.php';
+require __DIR__.'/../api/contact_sql_terrain.php';
 foreach ([
     ["DUPONT", "Jean", "Lure", "city", "[\"dupont\",\"jean\",\"lure\"]"],
     ["D'ARTAGNAN-Été", "  Jean-Pierre  Marie", "Saint-Étienne", "city", "[\"d artagnan ete\",\"jean pierre\",\"saint etienne\"]"],
@@ -351,6 +352,26 @@ bulk_throws(fn() => sql_screen_save_independent($db, ['specialLetters' => $lette
 $letters[1]['contactId'] = 'C2';
 sql_screen_save_independent($db, ['specialLetters' => $letters], $version(), $activity);
 bulk_assert(count($meta()['specialLetters']) === 2, 'Courrier spécial créé');
+
+// Campaign map: counts by exact commune text, attribution of every spelling of a commune.
+$groups = contact_terrain_dispatch($db, ['action' => 'terrain-groups'], $moderator)['groups'];
+$lureCount = array_sum(array_map(static fn($g) => $g['city'] === 'Lure' && $g['commune'] === '' ? $g['count'] : 0, $groups));
+bulk_assert($lureCount >= 2 && array_sum(array_column($groups, 'count')) === (int)$db->query('SELECT COUNT(*) FROM migration_contacts_work_v1 WHERE retired=0')->fetchColumn(), 'Comptage par commune');
+bulk_throws(fn() => contact_terrain_dispatch($db, ['action' => 'terrain-assign', 'receipt' => $receipt(), 'cities' => ['Lure'], 'commune' => 'Lure-centre', 'expected' => $lureCount + 1], $moderator), ContactSqlRevisionConflict::class, 'Effectif périmé refusé');
+bulk_throws(fn() => contact_terrain_dispatch($db, ['action' => 'terrain-assign', 'receipt' => $receipt(), 'cities' => [''], 'commune' => '__NONE__', 'expected' => 1], $moderator), ContactSqlProtected::class, 'Commune vide refusée');
+$assign = ['action' => 'terrain-assign', 'receipt' => $receipt(), 'cities' => ['Lure'], 'commune' => 'Lure-centre', 'expected' => $lureCount];
+bulk_assert(contact_terrain_dispatch($db, $assign, $moderator)['updated'] === $lureCount && $payload(2)['campaignMapCommune'] === 'Lure-centre', 'Commune attribuée');
+bulk_assert(contact_terrain_dispatch($db, $assign, $moderator)['replayed'] === true, 'Attribution rejouée');
+$after2 = $revision(2);
+contact_terrain_dispatch($db, ['action' => 'terrain-assign', 'receipt' => $receipt(), 'cities' => ['Lure'], 'commune' => '__AUTO__', 'expected' => $lureCount], $moderator);
+bulk_assert(!array_key_exists('campaignMapCommune', $payload(2)) && $revision(2) === $after2 + 1 && contact_excel_stale($db) === 0, 'Attribution automatique rétablie, index à jour');
+// Object collections and trombinoscope links through metadata-changes.
+sql_screen_save_independent($db, ['campaign' => ['geojson' => null, 'fileName' => 'carte.geojson', 'assignments' => ['f1' => ['porte']], 'importedAt' => ''], 'contactKeywords' => [['id' => 'sport', 'label' => 'Sport', 'color' => '#000000']]], $version(), $activity);
+bulk_assert($meta()['campaign']['fileName'] === 'carte.geojson' && (string)$db->query("SELECT JSON_TYPE(JSON_EXTRACT(state_json,'$.campaign')) FROM migration_admin_metadata_v1")->fetchColumn() === 'OBJECT', 'Collection objet enregistrée');
+bulk_throws(fn() => sql_screen_save_independent($db, ['campaign' => [1, 2]], $version(), $activity), InvalidArgumentException::class, 'Objet attendu');
+bulk_throws(fn() => sql_screen_save_independent($db, ['trombinoscopePeople' => [['id' => 'P', 'linkedContactId' => 'DUP']]], $version(), $activity), InvalidArgumentException::class, 'Trombinoscope vers référence ambiguë refusé');
+sql_screen_save_independent($db, ['trombinoscopePeople' => [['id' => 'P', 'linkedContactId' => 'C2']]], $version(), $activity);
+bulk_assert($meta()['trombinoscopePeople'][0]['linkedContactId'] === 'C2', 'Trombinoscope lié');
 
 // Historical sources untouched.
 bulk_assert((string)$db->query('SELECT SHA2(GROUP_CONCAT(payload ORDER BY ordinal),256) FROM migration_contacts_v1')->fetchColumn() === $snapshot, 'Miroir inchangé');

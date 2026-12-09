@@ -130,7 +130,15 @@ function sql_admin_save_compact(PDO $db,array $changes,string $version,array $ac
 function sql_screen_independent_keys(): array
 {
     return ['documents','documentFolders','mailTemplates','mobileAdminMenu','parliamentWork','calendarEvents','calendarEventCategories','campaignEvents','permanenceRequests','teamTasks','localFolders','teamFolders','permanenceKeywords','savedContactSearches',
-        'specialLetters','deathEmailTemplates','deathRelationOptions','deathCases'];
+        'specialLetters','deathEmailTemplates','deathRelationOptions','deathCases',
+        'contactKeywords','contactFields','deletedContactFields','templates','trombinoscopeCategories','trombinoscopePeople',
+        'citizenRequests','addons','campaign','photoLibrary'];
+}
+
+/** Collections stored as one object rather than a list. */
+function sql_screen_object_keys(): array
+{
+    return ['campaign','photoLibrary'];
 }
 
 /**
@@ -167,7 +175,11 @@ function sql_screen_save_independent(PDO $db,array $changes,string $version,arra
     $encode=static fn($v)=>json_encode($v,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
     $bind=[];$clauses=[];
     foreach ($changes as $key=>$value) {
-        if (!is_array($value)||!array_is_list($value)) throw new InvalidArgumentException('Liste attendue.');
+        if (!is_array($value)) throw new InvalidArgumentException('Liste attendue.');
+        if (in_array($key,sql_screen_object_keys(),true)) {
+            if ($value && array_is_list($value)) throw new InvalidArgumentException('Objet attendu.');
+            $value=(object)$value;
+        } elseif (!array_is_list($value)) throw new InvalidArgumentException('Liste attendue.');
         $bind[]='$.' . $key;
         $bind[]=$encode($value);
         $clauses[]="?, JSON_EXTRACT(?, '$')";
@@ -179,7 +191,7 @@ function sql_screen_save_independent(PDO $db,array $changes,string $version,arra
         if (!is_string($current)||!hash_equals($current,$version)) throw new SqlAdminMetadataConflict('État modifié par un autre utilisateur. Rechargez la page.');
         // Validate only newly introduced contact references. Existing unresolved links
         // are preserved, not silently deleted or redirected by an unrelated edit.
-        $referenceKeys=['calendarEvents','campaignEvents','permanenceRequests','teamTasks','savedContactSearches','specialLetters'];
+        $referenceKeys=['calendarEvents','campaignEvents','permanenceRequests','teamTasks','savedContactSearches','specialLetters','trombinoscopePeople'];
         if (isset($changes['deathCases'])) {
             $old=json_decode((string)$db->query("SELECT JSON_EXTRACT(state_json,'$.deathCases') FROM migration_admin_metadata_v1 WHERE id=1")->fetchColumn(),true,512,JSON_THROW_ON_ERROR);
             sql_screen_death_case_side_effects(is_array($old)?$old:[],$changes['deathCases']);
@@ -258,6 +270,7 @@ function sql_screen_business_references(string $collection,array $items): array
         } elseif ($collection==='permanenceRequests') $add($owner,$item['contactId']??null);
         elseif ($collection==='teamTasks') $add($owner,$item['linkedContactId']??null);
         elseif ($collection==='specialLetters') $add($owner,$item['contactId']??null);
+        elseif ($collection==='trombinoscopePeople') $add($owner,$item['linkedContactId']??null);
         elseif ($collection==='savedContactSearches') {
             foreach (['includeIds','excludeIds','snapshotIds'] as $field) foreach ($item[$field]??[] as $id) $add($owner.'/'.$field,$id);
         }
