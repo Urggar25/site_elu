@@ -46,3 +46,15 @@
 
 35. Les événements majeurs de campagne sont une collection autonome `campaignEvents` et ne se créent jamais automatiquement dans le calendrier. L'entrée calendrier optionnelle ne se crée que par le bouton explicite « Ajouter à l'agenda » et possède `campaignEventId`, le lien inverse `calendarEventId`. Sauvegarder les deux clés ensemble lorsqu'on crée, modifie, supprime le lien. Ne pas déplacer automatiquement les participants de campagne vers l'agenda et ne pas supprimer les anciennes données d'émargement qui y auraient été enregistrées.
 36. Pour la campagne, `participants` est une liste de `{contactId,status}` (registered/attended/absent) propre à chaque événement. Les changements d'identifiant et suppressions de contacts mettent à jour ce tableau. L'export Excel réutilise `participantWorkbookBytes`, avec numéros sous forme de texte. Le calendrier n'affiche plus de panneau d'émargement.
+
+
+## Règle impérative — sauvegardes ciblées et mémoire (2026-12-09)
+
+Incident : la création de dossiers décès a dépassé la limite PHP de 2 Gio après une modification qui lisait, décodait, réencodait et relisait toute la collection localContacts. Ne jamais reproduire cette stratégie.
+
+- Pour une mutation individuelle, rechercher uniquement le chemin JSON de l'identifiant exact (échapper les caractères LIKE %, _ et le caractère d'échappement), vérifier l'identifiant retourné, modifier uniquement ce chemin sous verrou transactionnel.
+- Ne jamais charger state_json ni la collection localContacts complète dans PHP pour une mutation individuelle, même pour vérifier la sauvegarde. Relire uniquement l'enregistrement modifié. Ne pas augmenter memory_limit pour masquer cette régression.
+- Initialiser les tableaux absents avant insertion et vérifier la présence effective du nouvel identifiant avant commit. Annuler la transaction si la vérification échoue. Ne confirmer côté navigateur qu'après réponse verified=true.
+- Pour les décès, conserver les contrôles de concurrence, de doublons et les mises à jour ciblées des destinataires. Ne pas remplacer toute la collection depuis un état navigateur ancien.
+- Avant déploiement : vérifier syntaxe PHP/JS et tester création, destinataire, génération de courrier et rechargement sur une base représentative de production, y compris identifiants avec underscores, tableau vide et deux sessions. Mesurer le pic de mémoire PHP; il ne doit pas dépendre du nombre de contacts pour une mutation individuelle.
+- À terme, normaliser les contacts et dossiers dans des tables SQL indexées plutôt que dans un document JSON géant; les opérations JSON restent coûteuses côté serveur SQL même si PHP ne lit qu'un enregistrement.
