@@ -193,7 +193,8 @@ function sql_screen_save_independent(PDO $db,array $changes,string $version,arra
         // are preserved, not silently deleted or redirected by an unrelated edit.
         $referenceKeys=['calendarEvents','campaignEvents','permanenceRequests','teamTasks','savedContactSearches','specialLetters','trombinoscopePeople'];
         if (isset($changes['deathCases'])) {
-            $old=json_decode((string)$db->query("SELECT JSON_EXTRACT(state_json,'$.deathCases') FROM migration_admin_metadata_v1 WHERE id=1")->fetchColumn(),true,512,JSON_THROW_ON_ERROR);
+            $raw=$db->query("SELECT JSON_EXTRACT(state_json,'$.deathCases') FROM migration_admin_metadata_v1 WHERE id=1")->fetchColumn();
+            $old=is_string($raw)&&$raw!=='' ? json_decode($raw,true,512,JSON_THROW_ON_ERROR) : [];
             sql_screen_death_case_side_effects(is_array($old)?$old:[],$changes['deathCases']);
         }
         $readOld=$db->prepare('SELECT JSON_EXTRACT(state_json,?) FROM migration_admin_metadata_v1 WHERE id=1');
@@ -201,8 +202,9 @@ function sql_screen_save_independent(PDO $db,array $changes,string $version,arra
         foreach ($referenceKeys as $key) {
             if (!array_key_exists($key,$changes)) continue;
             $readOld->execute(['$.'.$key]);
-            $old=json_decode((string)$readOld->fetchColumn(),true,512,JSON_THROW_ON_ERROR);
+            $raw=$readOld->fetchColumn();
             $readOld->closeCursor();
+            $old=is_string($raw)&&$raw!=='' ? json_decode($raw,true,512,JSON_THROW_ON_ERROR) : [];
             $existing=sql_screen_business_references($key,is_array($old)?$old:[]);
             foreach (array_diff_key(sql_screen_business_references($key,$changes[$key]),$existing) as $reference) {
                 $lookup->execute([$reference]);
