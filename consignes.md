@@ -69,3 +69,5 @@ Incident : la création de dossiers décès a dépassé la limite PHP de 2 Gio a
 - Synchronisation périodique à 30 secondes, avec contrôle immédiat au retour sur la fenêtre et notification entre onglets. Tester la concurrence et les formulaires en cours de saisie.
 - Mesurer sur un jeu de données représentatif : durée des requêtes, volume transféré, mémoire PHP, temps de recherche et rendu. Ne pas annoncer de gains mesurés sans benchmark.
 - Toute migration du JSON global vers des tables relationnelles doit être progressive, sauvegardée, réversible et validée avant bascule.
+
+- Ne jamais confondre une photographie de contacts vérifiée à sa création avec un état actuel. Avant l'indexation et la séparation des métadonnées, rattraper les écarts par position sur une copie de travail non utilisée, sous gel des écritures ; conserver le miroir initial et le JSON. Vérifier les empreintes des fiches et de la source, refuser une dérive. Les ordinaux de deux photographies ne sont pas des identifiants métier.
