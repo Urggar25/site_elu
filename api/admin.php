@@ -1231,6 +1231,17 @@ if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true) {
             $version=(string)$database->query('SELECT CAST(UNIX_TIMESTAMP(updated_at) AS CHAR) FROM migration_admin_metadata_v1 WHERE id=1')->fetchColumn();
             json_response(['ok'=>true,'verified'=>true,'version'=>$version]);
         }
+        if (($input['action'] ?? '')==='list-preview') {
+            $database->beginTransaction();
+            $meta=contact_screen_state($database);
+            $item=$input['item']??null;
+            if (!is_array($item)||!is_string($item['id']??null)||$item['id']==='') throw new InvalidArgumentException('Liste invalide.');
+            $meta['state']['savedContactSearches']=array_values(array_filter($meta['state']['savedContactSearches']??[],static fn($row)=>($row['id']??null)!==$item['id']));
+            $meta['state']['savedContactSearches'][]=$item;
+            $result=contact_screen_page($database,['savedListId'=>$item['id'],'includeDeceased'=>true,'perPage'=>5],$meta['state']);
+            $database->commit();
+            json_response(['ok'=>true]+$result);
+        }
         if (($input['action'] ?? '')==='page') {
             $database->beginTransaction();
             $meta=contact_screen_state($database);
