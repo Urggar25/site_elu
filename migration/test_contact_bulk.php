@@ -131,6 +131,20 @@ contact_index_load($db, fopen($projection, 'rb'));
 unlink($tsv); unlink($projection);
 sql_admin_load_compact($db);
 
+// Check projection parity on the existing fictitious fixture, before and after DDL.
+$searchFilters=['rules'=>[['field'=>'firstName','op'=>'contains','value'=>'helene']],'perPage'=>2];
+$searchMeta=contact_screen_state($db)['state'];
+$oldPage=contact_screen_page($db,$searchFilters,$searchMeta);
+foreach (explode(';',preg_replace('/^--[^\\r\\n]*$/m','',file_get_contents(__DIR__.'/contact_search_performance.sql'))) as $statement) {
+    if (trim($statement)==='') continue;
+    $q=$db->query($statement); if ($q->columnCount()) $q->fetchAll(); $q->closeCursor();
+}
+$newPage=contact_screen_page($db,$searchFilters,$searchMeta);
+bulk_assert($newPage['performance']['projection']===true,'Projection active');
+unset($oldPage['performance'],$newPage['performance']);
+bulk_assert($oldPage===$newPage,'Parité recherche projetée');
+
+
 $admin = ['id' => 1, 'role' => 'admin', 'login' => 'admin', 'first_name' => 'Fictif', 'last_name' => 'ADMIN'];
 $moderator = ['id' => 2, 'role' => 'moderator', 'login' => 'mod'];
 $receipt = static fn(): string => bin2hex(random_bytes(16));

@@ -56,6 +56,19 @@ function contact_screen_field_sql(string $field): string {
     foreach ($aliases[$field] as $alias) $parts[]="NULLIF(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(c.payload,'$.$alias')),'null'),'')";
     return "JSON_QUOTE(COALESCE(".implode(',',$parts).",''))";
 }
+/** Request-local capability flag. Only the page endpoint enables it after checking the schema.
+ * Other callers retain the same legacy predicates until they opt in. */
+function contact_screen_projection(?PDO $db=null): bool {
+    static $ready=false;
+    if ($db!==null) {
+        $ready=(int)$db->query("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='migration_contacts_work_v1' AND COLUMN_NAME IN ('search_first_norm','search_last_norm','search_usage_norm','search_birth_norm','search_city_norm','search_first_raw','search_last_raw','search_usage_raw','search_birth_raw','search_city_raw')")->fetchColumn()===10;
+    }
+    return $ready;
+}
+function contact_screen_projection_column(string $field,string $suffix): ?string {
+    $map=['firstName'=>'first','lastName'=>'last','usageName'=>'usage','birthName'=>'birth','city'=>'city'];
+    return contact_screen_projection() && isset($map[$field]) ? 'c.search_'.$map[$field].'_'.$suffix : null;
+}
 function contact_screen_rule(string $field,string $type,string $op,string $value,array &$args): string {
     $p=contact_screen_field_sql($field);
     $array="CASE WHEN JSON_TYPE($p)='ARRAY' THEN $p ELSE JSON_ARRAY($p) END";
@@ -79,11 +92,15 @@ function contact_screen_rule(string $field,string $type,string $op,string $value
     }
     if (!in_array($op,['contains','not_contains','equals','not_equals','starts_with'],true)) throw new InvalidArgumentException('Opérateur invalide.');
     $neg=in_array($op,['not_contains','not_equals'],true);
+    // City retains its array/null fallback: historical non-scalar values must not change semantics.
+    $projected=$type==='text' && $field!=='city' ? contact_screen_projection_column($field,'norm') : null;
+    if ($projected!==null) $norm=$projected;
     if (in_array($op,['equals','not_equals'],true)) {
         $test="$norm = ?";$args[]=$value;
     } else {
         $test="$norm LIKE ? ESCAPE '!'";$args[]=($op==='starts_with'?'':'%').contact_screen_like($value).'%';
     }
+    if ($projected!==null) return ($neg?'NOT ':'')."($test)";
     // Alias fields are scalar by construction (contact_screen_field_sql returns JSON_QUOTE).
     // Avoid a correlated JSON_TABLE for every contact; preserve the exact normalization and LIKE pattern.
     if (in_array($field,['firstName','lastName','usageName','birthName','birthDate'],true)) {
@@ -175,18 +192,24 @@ function contact_screen_plan(array $filters,array $metadata): array {
     $order="CASE WHEN c.ordinal>$boundary THEN 0 ELSE 1 END, CASE WHEN c.ordinal>$boundary THEN c.ordinal ELSE 0 END DESC,c.ordinal";
     if ($sort!=='') {
         if (!is_string($sort)||!isset($fields[$sort])) throw new InvalidArgumentException('Tri invalide.');
-        $order='JSON_UNQUOTE('.contact_screen_field_sql($sort).') COLLATE utf8mb4_unicode_ci '.(($filters['sortOrder'] ?? '')==='desc'?'DESC':'ASC').', c.ordinal';
+        $sortExpr=contact_screen_projection_column($sort,'raw') ?? ('JSON_UNQUOTE('.contact_screen_field_sql($sort).')');
+        $order=$sortExpr.' COLLATE utf8mb4_unicode_ci '.(($filters['sortOrder'] ?? '')==='desc'?'DESC':'ASC').', c.ordinal';
     }
     return ['from'=>' FROM migration_contacts_work_v1 c JOIN migration_contact_search_v1 s ON c.ordinal=s.ordinal WHERE '.implode(' AND ',$where),'args'=>$args,'order'=>$order];
 }
 function contact_screen_page(PDO $db,array $filters,array $metadata): array {
     $limit=contact_sql_pos($filters['perPage'] ?? 100,'perPage',1,1000);
     $page=contact_sql_pos($filters['page'] ?? 1,'page',1,1000000);
+    $started=hrtime(true);
+    $projected=contact_screen_projection($db);
     $plan=contact_screen_plan($filters,$metadata);
+    $planned=hrtime(true);
     $total=(int)contact_lifecycle_statement($db,'SELECT COUNT(*)'.$plan['from'],$plan['args'])->fetchColumn();
+    $counted=hrtime(true);
     $page=min($page,max(1,(int)ceil($total/$limit)));
     // Resolve only the page ordinals before reading wide payloads and computing link IDs.
     $ids=contact_lifecycle_statement($db,'SELECT c.ordinal'.$plan['from'].' ORDER BY '.$plan['order'].' LIMIT ? OFFSET ?',array_merge($plan['args'],[$limit,($page-1)*$limit]))->fetchAll(PDO::FETCH_COLUMN);
+    $paged=hrtime(true);
     $rows=[];
     if ($ids) {
         $in=implode(',',array_fill(0,count($ids),'?'));
@@ -199,12 +222,21 @@ function contact_screen_page(PDO $db,array $filters,array $metadata): array {
         foreach ($rows as $row) $byId[(string)$row['ordinal']]=$row;
         $rows=array_map(static fn($id)=>$byId[(string)$id],$ids);
     }
+    $loaded=hrtime(true);
     $result=[];
     foreach ($rows as $row) {
         $result[]=['ordinal'=>(string)$row['ordinal'],'revision'=>(string)$row['revision'],'historicalId'=>$row['contact_id'],'linkId'=>$row['link_id'],'contact'=>json_decode($row['payload'],false,512,JSON_THROW_ON_ERROR)];
     }
-    $people=(int)$db->query('SELECT COUNT(*) FROM migration_contacts_work_v1 c JOIN migration_contact_search_v1 s ON c.ordinal=s.ordinal WHERE c.retired=0 AND s.institution=0')->fetchColumn();
-    return ['total'=>$total,'people'=>$people,'page'=>$page,'rows'=>$result];
+    $decoded=hrtime(true);
+    // Reuse the exact filtered count when the predicates are identical.
+    $allPeople=' FROM migration_contacts_work_v1 c JOIN migration_contact_search_v1 s ON c.ordinal=s.ordinal WHERE c.retired=0 AND s.institution=0';
+    $people=$plan['from']===$allPeople ? $total : (int)$db->query('SELECT COUNT(*)'.$allPeople)->fetchColumn();
+    $finished=hrtime(true);
+    $ms=static fn($a,$b)=>round(($b-$a)/1000000,2);
+    return ['total'=>$total,'people'=>$people,'page'=>$page,'rows'=>$result,'performance'=>[
+        'projection'=>$projected,'planMs'=>$ms($started,$planned),'countMs'=>$ms($planned,$counted),
+        'pageMs'=>$ms($counted,$paged),'payloadMs'=>$ms($paged,$loaded),'decodeMs'=>$ms($loaded,$decoded),
+        'peopleMs'=>$ms($decoded,$finished),'totalMs'=>$ms($started,$finished)]];
 }
 function contact_screen_slug(string $v): string {
     if (class_exists('Normalizer')) {

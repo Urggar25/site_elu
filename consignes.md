@@ -74,3 +74,5 @@ Incident : la création de dossiers décès a dépassé la limite PHP de 2 Gio a
 - En mode SQL, une opération de masse n'envoie jamais une liste de fiches calculée par le navigateur comme vérité : elle envoie le périmètre (ordinaux sélectionnés ou critères) et le nombre affiché ; le serveur recalcule avec `contact_screen_plan` et refuse tout écart. Ne pas décoder les métadonnées en tableaux associatifs avant de les réécrire : un objet vide `{}` deviendrait `[]`.
 
 - Recherche SQL : éviter JSON_TABLE pour les champs identité déjà scalaires ; paginer les ordinaux avant de lire les payloads et résoudre les alias. Ne pas remplacer une recherche contient par un préfixe sans validation. Mesurer sur Hostinger avant d'annoncer un gain.
+
+- Les projections persistantes SQL sont calculées depuis payload, sans écriture manuelle. Vérifier leur présence avant utilisation et conserver les anciens critères en secours. Les recherches contient restent des sous-chaînes, pas des préfixes.
