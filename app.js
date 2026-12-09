@@ -1676,6 +1676,7 @@ async function saveAdminStateToDatabaseOnly(operation = "mise a jour", target = 
 }
 
 async function saveAdminEntityUpdates(entityUpdates, operation = "mise a jour", target = "administration", detail = "", previousState = null) {
+  if(sqlContactScreen.active&&target==="dossier deces")return sqlScreenSaveDeath(entityUpdates,operation,previousState);
   adminStateSaveCount += 1;
   adminSyncStatus = "saving";
   adminSyncMessage = "Sauvegarde en cours...";
@@ -1842,7 +1843,7 @@ function resetContactLookupCaches() {
 
 function contactById(id = "") {
   if (!id) return null;
-  if(sqlContactScreen.active)return sqlContactScreen.page?.rows.find(c=>c.id===id)||null;
+  if(sqlContactScreen.active)return sqlContactScreen.page?.rows.find(c=>c.id===id)||sqlContactScreen.refs.get(id)||null;
   if (!contactByIdCache) contactByIdCache = new Map((adminState.localContacts || []).map((contact) => [contact.id, contact]));
   return contactByIdCache.get(id) || null;
 }
@@ -2545,6 +2546,7 @@ function renderAdmin() {
   mountDocumentPdfPreview();
   mountSpreadsheetEditor();
   sqlScreenRememberForm();
+  if(sqlContactScreen.active&&activeAdminSection==="death")document.querySelectorAll("[data-contact-picker]").forEach(root=>sqlScreenPicker(root.dataset.contactPicker,root));
   if (activeAdminSection === "saved-contact-searches" && !sqlContactScreen.active) {
     hydrateSavedContactStats(document.querySelector("#admin-view .saved-contact-searches"));
     refreshSavedListBuilder(document.querySelector("[data-saved-list-builder]"));
@@ -2572,7 +2574,10 @@ function renderAdminView() {
   if (activeAdminSection === "calendar") return renderCalendar();
   if (activeAdminSection === "contact-io") return renderContactImportExport();
   if (activeAdminSection === "contact-fields") return renderContactFieldsAdmin();
-  if (activeAdminSection === "death") return renderDeath();
+  if (activeAdminSection === "death") {
+    if(sqlContactScreen.active&&!sqlScreenEnsureDeathRefs())return `<section class="admin-panel"><h2>Dossiers décès</h2><p>${text(sqlContactScreen.refsError||"Chargement des références SQL…")}</p>${sqlContactScreen.refsError?`<button type="button" class="secondary-action" data-sql-death-retry>Réessayer</button>`:""}</section>`;
+    return renderDeath();
+  }
   if (activeAdminSection === "special-letters") return renderSpecialLetters();
   if (activeAdminSection === "content") return renderContentAdmin();
   if (activeAdminSection === "homepage") return renderHomepageAdmin();
@@ -6671,6 +6676,7 @@ function contactPickerRoot(key) {
 
 function refreshContactSearchPicker(key, root = contactPickerRoot(key)) {
   if (!root) return;
+  if(sqlContactScreen.active)return sqlScreenPicker(key,root);
   const picker = adminFilters.contactPickers?.[key] || {};
   const query = String(picker.q || "");
   const searchMode = root.dataset.contactPickerMode || "default";
@@ -9049,6 +9055,8 @@ document.addEventListener("change",event=>{
   if(event.target.matches('[data-saved-list-builder] select, [data-saved-list-builder] input[name="sourceIds"]'))refreshSavedListBuilder(event.target.closest("[data-saved-list-builder]"));
 });
 document.addEventListener("click", async (event) => {
+  if(sqlContactScreen.active&&event.target.closest("[data-sql-death-retry]")){sqlContactScreen.refsError="";renderAdmin();return;}
+  if(sqlContactScreen.active&&event.target.closest("[data-death-letter], [data-death-response]")){showToast("Le suivi des courriers et leurs notes SQL ne sont pas encore raccordés.");return;}
   if(sqlContactScreen.active&&event.target.closest("[data-sql-contact-retry]")){sqlContactScreen.key="";renderAdmin();return;}
   if(sqlContactScreen.active&&event.target.closest("[data-contact-keyword-create]")){showToast("Créez le mot-clé depuis la fiche contact en recette SQL.");return;}
   beginAdminMutationSnapshot();
@@ -9686,6 +9694,7 @@ document.addEventListener("click", async (event) => {
 
   const openContact = event.target.closest("[data-open-contact]");
   if (openContact) {
+    if(sqlContactScreen.active&&!openContact.dataset.openContact.startsWith("sql-row:")){sqlScreenOpenReference(openContact.dataset.openContact);return;}
     selectedContactId = openContact.dataset.openContact;
     contactMobileDetailOpen = true;
     activeAdminSection = "contacts";
@@ -9934,6 +9943,7 @@ document.addEventListener("click", async (event) => {
   if (contactDeleteSearch) { deleteContactSearch(contactDeleteSearch.dataset.contactDeleteSearch); return; }
 
   if (event.target.closest("[data-contact-reset-filters]")) {
+    sqlContactScreen.exactOrdinal="";
     adminFilters.contacts = { perPage: contactSearchFilters().perPage, page: 1 };
     adminFilters.activeSavedContactSearchId = "";
     clearContactSelection();
@@ -10242,7 +10252,7 @@ document.addEventListener("submit", async (event) => {
     const key = filter.dataset.adminFilter;
     const values = new FormData(filter, event.submitter);
     adminFilters[key] = Object.fromEntries(values.entries());
-    if (key === "contacts") { contactMobileDetailOpen=false; adminFilters.contacts.keywordIds = normalizedContactKeywordIds(values.getAll("keywordIds")); adminFilters.contacts.keywordExcludeIds = normalizedContactKeywordIds(values.getAll("keywordExcludeIds")); adminFilters.contacts.keywordMode = values.get("keywordMode") === "AND" ? "AND" : "OR"; adminFilters.contacts.extraRules=contactExtraRulesFromForm(filter); adminFilters.contacts.page = event.submitter?.name==="page"?Math.max(1,Number(event.submitter.value)||1):1; adminFilters.activeSavedContactSearchId = ""; if(event.submitter?.name!=="page")clearContactSelection(); }
+    if (key === "contacts") { if(event.submitter?.name!=="page")sqlContactScreen.exactOrdinal=""; contactMobileDetailOpen=false; adminFilters.contacts.keywordIds = normalizedContactKeywordIds(values.getAll("keywordIds")); adminFilters.contacts.keywordExcludeIds = normalizedContactKeywordIds(values.getAll("keywordExcludeIds")); adminFilters.contacts.keywordMode = values.get("keywordMode") === "AND" ? "AND" : "OR"; adminFilters.contacts.extraRules=contactExtraRulesFromForm(filter); adminFilters.contacts.page = event.submitter?.name==="page"?Math.max(1,Number(event.submitter.value)||1):1; adminFilters.activeSavedContactSearchId = ""; if(event.submitter?.name!=="page")clearContactSelection(); }
     renderAdmin();
     return;
   }
