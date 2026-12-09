@@ -2,7 +2,7 @@ const STORAGE_KEY = "emeric-salmon-site-v3";
 const SESSION_KEY = "emeric-salmon-current-user";
 const ADMIN_STORAGE_KEY = "emeric-salmon-admin-v2";
 const LEGACY_STORAGE_KEYS = ["emeric-sallmon-site-v3", "emeric-salmon-site-v2", "emeric-salmon-admin-v1"];
-const ASSET_VERSION = "20261107-staff-activity-v1";
+const ASSET_VERSION = "20261209-sql-screen-v2";
 const API_BASE = "api";
 const EVENT_PHOTO_FOLDER_ID = "photos-evenements";
 const IS_LOCAL_MODE = ["localhost", "127.0.0.1", ""].includes(window.location.hostname) || window.location.protocol === "file:";
@@ -1248,6 +1248,7 @@ function saveState(keys = null) {
 function expireCurrentSession(message = "Votre session a expire. Reconnectez-vous pour reprendre la ou vous en etiez.") {
   const hadSession = Boolean(currentUserId);
   currentUserId = "";
+  sqlScreenReset();
   localStorage.removeItem(SESSION_KEY);
   adminApiLoaded = false;
   adminApiLoadRequested = false;
@@ -1443,7 +1444,12 @@ async function performAdminApiRequest(method = "GET", payload = null) {
 
 function adminApiRequest(method = "GET", payload = null) {
   if (method !== "POST") return performAdminApiRequest(method, payload);
-  const request = adminSaveQueue.then(() => performAdminApiRequest(method, payload));
+  const sqlMode=sqlContactScreen.active;
+  const expectedVersion=adminStateVersion;
+  const request = adminSaveQueue.then(() => {
+    if(sqlMode!==sqlContactScreen.active)throw new Error("Le mode de stockage a changé. Rechargez la page.");
+    return sqlMode?sqlScreenSaveMetadata(payload,expectedVersion):performAdminApiRequest(method,payload);
+  });
   adminSaveQueue = request.catch(() => undefined);
   return request;
 }
@@ -1452,6 +1458,7 @@ async function adminFileApiRequest(action, formData) {
   const response = await fetch(`${API_BASE}/admin.php?action=${encodeURIComponent(action)}`, {
     method: "POST",
     credentials: "include",
+    headers:sqlContactScreen.active?{"X-Contact-Screen-Token":sqlContactScreen.csrf}:{},
     body: formData
   });
   const raw = await response.text();
@@ -1462,6 +1469,7 @@ async function adminFileApiRequest(action, formData) {
     data = { error: raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 500) };
   }
   if (!response.ok || data.ok === false) {
+    if(response.status===401&&currentUserId)expireCurrentSession();
     throw new Error(data.error || `API administration indisponible (${response.status})`);
   }
   return data;
@@ -1487,6 +1495,7 @@ async function loadAdminUsersFromApi() {
 }
 
 async function synchronizeAdminNow() {
+  if(sqlContactScreen.active){await loadAdminStateFromApi();return;}
   await persistAdminState("synchronisation", "sync", "Synchronisation manuelle");
   if (activeAdminSection === "users") {
     adminUsersLoaded = false;
@@ -1568,6 +1577,15 @@ async function loadAdminStateFromApi(showLoading = false) {
     if (data.state) {
       adminApiLoaded = true;
       adminStateVersion = String(data.version || adminStateVersion);
+      if(data.storage==="sql-screen") {
+        if(Object.prototype.hasOwnProperty.call(data.state,"localContacts"))throw new Error("État SQL invalide.");
+        adminState=normalizeAdminState(data.state);
+        sqlScreenUseState(data);
+        resetContactLookupCaches();
+        adminSyncStatus="synced";adminSyncMessage="Contacts SQL — recette isolée.";
+        renderAdmin();return;
+      }
+      if(sqlContactScreen.active)sqlScreenReset();
       const hasRemoteData = ["localContacts", "teamTasks", "permanenceRequests", "templates", "deathCases", "specialLetters", "addons", "activityLog", "documents", "documentFolders"].some((key) => Array.isArray(data.state[key]) && data.state[key].length);
       if (!hasRemoteData) {
         adminSyncStatus = "synced";
@@ -1664,6 +1682,7 @@ async function saveAdminStateToDatabaseOnly(operation = "mise a jour", target = 
 }
 
 async function saveAdminEntityUpdates(entityUpdates, operation = "mise a jour", target = "administration", detail = "", previousState = null) {
+  if(sqlContactScreen.active&&target==="dossier deces")return sqlScreenSaveDeath(entityUpdates,operation,previousState);
   adminStateSaveCount += 1;
   adminSyncStatus = "saving";
   adminSyncMessage = "Sauvegarde en cours...";
@@ -1830,6 +1849,7 @@ function resetContactLookupCaches() {
 
 function contactById(id = "") {
   if (!id) return null;
+  if(sqlContactScreen.active)return sqlContactScreen.page?.rows.find(c=>c.id===id)||sqlContactScreen.refs.get(id)||null;
   if (!contactByIdCache) contactByIdCache = new Map((adminState.localContacts || []).map((contact) => [contact.id, contact]));
   return contactByIdCache.get(id) || null;
 }
@@ -2531,7 +2551,9 @@ function renderAdmin() {
   </section>`;
   mountDocumentPdfPreview();
   mountSpreadsheetEditor();
-  if (activeAdminSection === "saved-contact-searches") {
+  sqlScreenRememberForm();
+  if(sqlContactScreen.active&&activeAdminSection==="death")document.querySelectorAll("[data-contact-picker]").forEach(root=>sqlScreenPicker(root.dataset.contactPicker,root));
+  if (activeAdminSection === "saved-contact-searches" && !sqlContactScreen.active) {
     hydrateSavedContactStats(document.querySelector("#admin-view .saved-contact-searches"));
     refreshSavedListBuilder(document.querySelector("[data-saved-list-builder]"));
   }
@@ -2543,6 +2565,7 @@ function renderAdmin() {
 
 function renderAdminView() {
   if (!adminApiLoaded) return renderAdminDatabaseRequired();
+  if(sqlContactScreen.active&&!sqlScreenSectionAllowed(activeAdminSection))return `<section class="admin-panel"><h2>Parcours SQL non raccordé</h2><p>Cette rubrique ne peut pas écrire dans le JSON pendant la recette.</p><button class="secondary-action" data-admin-section="contacts">Retour aux contacts</button></section>`;
   if (activeAdminSection === "dashboard") return renderDashboard();
   if (activeAdminSection === "team") return renderTeam();
   if (activeAdminSection === "permanence") return renderPermanence();
@@ -2557,7 +2580,10 @@ function renderAdminView() {
   if (activeAdminSection === "calendar") return renderCalendar();
   if (activeAdminSection === "contact-io") return renderContactImportExport();
   if (activeAdminSection === "contact-fields") return renderContactFieldsAdmin();
-  if (activeAdminSection === "death") return renderDeath();
+  if (activeAdminSection === "death") {
+    if(sqlContactScreen.active&&!sqlScreenEnsureDeathRefs())return `<section class="admin-panel"><h2>Dossiers décès</h2><p>${text(sqlContactScreen.refsError||"Chargement des références SQL…")}</p>${sqlContactScreen.refsError?`<button type="button" class="secondary-action" data-sql-death-retry>Réessayer</button>`:""}</section>`;
+    return renderDeath();
+  }
   if (activeAdminSection === "special-letters") return renderSpecialLetters();
   if (activeAdminSection === "content") return renderContentAdmin();
   if (activeAdminSection === "homepage") return renderHomepageAdmin();
@@ -3401,6 +3427,7 @@ function normalizedContactKeywordIds(values) {
   return [...new Set(items.map(value => slugify(value)).filter(value => value !== "item"))].slice(0,100);
 }
 function contactKeywordChoices() {
+  if(sqlContactScreen.active)return sqlScreenKeywordChoices();
   const choices = new Map();
   const counts = new Map();
   normalizeKeywords(adminState.contactKeywords || []).forEach(word => {
@@ -5008,24 +5035,29 @@ function deleteTrombinoscopePerson(id) {
 
 function renderContacts() {
   const filters = contactSearchFilters();
-  const contacts = filteredContacts();
-  const allFilteredSelected = isAllFilteredContactSelectionActive(filters);
-  const pageCount = Math.max(1, Math.ceil(contacts.length / filters.perPage));
-  const page = Math.min(filters.page, pageCount);
-  const pageContacts = contacts.slice((page - 1) * filters.perPage, page * filters.perPage);
+  const sql=sqlContactScreen.active;
+  const remote=sql?sqlScreenPage(filters):null;
+  const contacts=sql?remote.rows:filteredContacts();
+  const total=sql?remote.total:contacts.length;
+  const people=sql?remote.people:adminState.localContacts.filter(item=>item.entityType!=="institution").length;
+  const allFilteredSelected=isAllFilteredContactSelectionActive(filters);
+  const pageCount=Math.max(1,Math.ceil(total/filters.perPage));
+  const page=sql?remote.page:Math.min(filters.page,pageCount);
+  const pageContacts=sql?contacts:contacts.slice((page-1)*filters.perPage,page*filters.perPage);
   const selected = contacts.find(contact=>contact.id===selectedContactId) || contacts[0];
   selectedContactId = selected?.id || "";
-  const selectedCount = allFilteredSelected ? contacts.length : selectedContactIds.size;
-  const selectedInResults = allFilteredSelected ? contacts.length : selectedContactIds.size ? contacts.reduce((count, contact) => count + Number(selectedContactIds.has(contact.id)), 0) : 0;
+  const selectedCount = allFilteredSelected ? total : selectedContactIds.size;
+  const selectedInResults = allFilteredSelected ? total : selectedContactIds.size ? contacts.reduce((count, contact) => count + Number(selectedContactIds.has(contact.id)), 0) : 0;
   const activeList = normalizeSavedContactSearches(adminState.savedContactSearches).find(item=>item.id===adminFilters.activeSavedContactSearchId);
-  const activeListError = activeList?savedListPreview(activeList,normalizeSavedContactSearches(adminState.savedContactSearches)).error:"";
+  const activeListError = !sql&&activeList?savedListPreview(activeList,normalizeSavedContactSearches(adminState.savedContactSearches)).error:"";
   return `<div class="contacts-admin contact-search-page">
-    ${contactDeletionProgress ? renderContactDeletionProgress() : ""}
+    ${contactDeletionProgress&&!sql ? renderContactDeletionProgress() : ""}
+    ${sql?'<section class="admin-panel" role="status">Mode SQL de recette isolée. '+(sqlContactScreen.pending?'Recherche en cours…':sqlContactScreen.error?text(sqlContactScreen.error)+' <button type="button" class="secondary-action compact" data-sql-contact-retry>Réessayer</button>':'Résultats SQL — aucune écriture dans le JSON.')+'</section>':""}
     ${activeListError?`<section class="saved-list-error" role="alert">⚠ Liste indisponible : ${text(activeListError)}. Vérifiez les listes sources dans « Listes de contacts ».</section>`:""}
     <section class="contact-search-panel">
       <header class="contact-search-head">
-        <div><h2>Contacts</h2><p>${contacts.length} résultat(s) sur ${adminState.localContacts.filter((item) => item.entityType !== "institution").length} personne(s)</p></div>
-        <div class="contact-search-head-actions"><button class="secondary-action compact contact-create-shortcut" type="button" data-contact-create-shortcut aria-label="Créer un nouveau contact">+ Nouveau contact</button><button class="secondary-action compact" type="button" data-admin-section="contact-io">Import / export</button><button class="secondary-action compact" type="button" data-bulk-shortcut>Mise à jour de fiches</button></div>
+        <div><h2>Contacts</h2><p>${total} résultat(s) sur ${people} personne(s)</p></div>
+        <div class="contact-search-head-actions"><button class="secondary-action compact contact-create-shortcut" type="button" data-contact-create-shortcut aria-label="Créer un nouveau contact">+ Nouveau contact</button><button class="secondary-action compact" type="button" data-admin-section="contact-io">Import / export</button>${sql?"":`<button class="secondary-action compact" type="button" data-bulk-shortcut>Mise à jour de fiches</button>`}</div>
       </header>
       <form class="contact-search-primary-actions" data-admin-filter="contacts">
         <div class="contact-universal-search"><label for="contact-query-input">Recherche dans tous les champs</label><div class="contact-universal-input"><input id="contact-query-input" name="q" type="search" autocomplete="off" value="${attr(filters.q||"")}" placeholder="Nom, prénom, organisation, téléphone, mot-clé…"/><button class="primary-action" type="submit">Rechercher</button></div></div>
@@ -5040,10 +5072,10 @@ function renderContacts() {
         ${renderContactKeywordFilters(filters)}
         ${renderContactDynamicFilters(filters)}
         ${renderContactFilterChips(filters)}
-        ${renderContactPagination({ ...filters, page }, contacts.length)}
+        ${renderContactPagination({ ...filters, page }, total)}
       </form>
-      <div class="contact-search-quick-actions">${adminFilters.activeSavedContactSearchId?`<span class="contact-current-search">Recherche enregistrée active</span>`:""}<button type="button" class="secondary-action compact" data-contact-save-search>Enregistrer la recherche</button><button type="button" class="secondary-action compact" data-admin-section="saved-contact-searches">Gérer mes listes</button></div>
-      <div class="contact-saved-popover-wrap">
+      <div class="contact-search-quick-actions" ${sql?"hidden":""}>${adminFilters.activeSavedContactSearchId?`<span class="contact-current-search">Recherche enregistrée active</span>`:""}<button type="button" class="secondary-action compact" data-contact-save-search>Enregistrer la recherche</button><button type="button" class="secondary-action compact" data-admin-section="saved-contact-searches">Gérer mes listes</button></div>
+      <div class="contact-saved-popover-wrap" ${sql?"hidden":""}>
         <button type="button" class="secondary-action compact contact-saved-toggle" data-contact-saved-toggle aria-expanded="false" aria-controls="contact-saved-popover">Recherches sauvegardées (${normalizeSavedContactSearches(adminState.savedContactSearches).length}) ▾</button>
         <div id="contact-saved-popover" class="contact-saved-popover" hidden></div>
       </div>
@@ -5053,11 +5085,11 @@ function renderContacts() {
         <div class="contact-selection-toolbar">
           <strong>${selectedCount} contact(s) sélectionné(s)</strong>
           <button class="secondary-action compact" type="button" data-contact-select-page>Sélectionner cette page</button>
-          <button class="secondary-action compact" type="button" data-contact-select-filtered>Sélectionner les ${contacts.length} résultats</button>
+          <button class="secondary-action compact" type="button" data-contact-select-filtered>Sélectionner les ${total} résultats</button>
           <button class="secondary-action compact" type="button" data-contact-clear-selection>Vider</button>
-          <button class="secondary-action compact" type="button" data-contact-list-from-selection ${selectedCount?"":"disabled"}>Créer une liste avec la sélection</button>
-          ${isAdmin() ? `<button class="secondary-action compact danger" type="button" data-delete-selected-contacts ${selectedCount ? "" : "disabled"}>Supprimer la sélection</button>` : ""}
-          <small>${selectedInResults} selectionne(s) dans les resultats filtres</small>
+          ${sql?"":`<button class="secondary-action compact" type="button" data-contact-list-from-selection ${selectedCount?"":"disabled"}>Créer une liste avec la sélection</button>`}
+          ${isAdmin()&&!sql ? `<button class="secondary-action compact danger" type="button" data-delete-selected-contacts ${selectedCount ? "" : "disabled"}>Supprimer la sélection</button>` : ""}
+          <small>${selectedInResults} selectionne(s) ${sql&&!allFilteredSelected?"sur cette page":"dans les resultats filtres"}</small>
         </div>
         ${pageContacts.map((contact) => `<article class="contact-result-row ${selected?.id === contact.id ? "is-active" : ""}">
           <label class="contact-result-check"><input type="checkbox" data-contact-select="${attr(contact.id)}" ${isContactSelected(contact, filters) ? "checked" : ""} aria-label="Sélectionner ${attr(contactDisplayName(contact))}" /></label>
@@ -5088,8 +5120,9 @@ function updateContactDeletionProgressDom() {
 }
 let contactIoTab = "import";
 function renderContactImportExport() {
-  const tab = ["import", "export", "create", "update", "repair"].includes(contactIoTab) ? contactIoTab : "import";
-  const count = (adminState.localContacts || []).filter(c => c.entityType !== "institution").length;
+  const sql=sqlContactScreen.active;
+  const tab = (sql?["import","create","export"]:["import", "export", "create", "update", "repair"]).includes(contactIoTab) ? contactIoTab : (sql?"create":"import");
+  const count = sql?(sqlContactScreen.page?.people??0):(adminState.localContacts || []).filter(c => c.entityType !== "institution").length;
   const createFields = contactFields().filter(field => field.id !== "id" && field.id !== "deathDateApprox" && field.id !== "emailCampaignStatus");
   return `<div class="contacts-admin contact-io-page">
     <section class="contact-io-hero">
@@ -5101,11 +5134,11 @@ function renderContactImportExport() {
       <button type="button" data-contact-io-tab="import" class="${tab==="import"?"is-active":""}" aria-current="${tab==="import"?"page":"false"}"><span>01</span> Importer</button>
       <button type="button" data-contact-io-tab="export" class="${tab==="export"?"is-active":""}" aria-current="${tab==="export"?"page":"false"}"><span>02</span> Exporter</button>
       <button type="button" data-contact-io-tab="create" class="${tab==="create"?"is-active":""}" aria-current="${tab==="create"?"page":"false"}"><span>03</span> Créer un contact</button>
-      <button type="button" data-contact-io-tab="update" class="${tab==="update"?"is-active":""}" aria-current="${tab==="update"?"page":"false"}"><span>04</span> Mise à jour de fiches</button>
-      ${isAdmin()?`<button type="button" data-contact-io-tab="repair" class="${tab==="repair"?"is-active":""}" aria-current="${tab==="repair"?"page":"false"}"><span>05</span> Réparer l’encodage</button>`:""}
+      <button type="button" ${sql?"disabled":""} data-contact-io-tab="update" class="${tab==="update"?"is-active":""}" aria-current="${tab==="update"?"page":"false"}"><span>04</span> Mise à jour de fiches</button>
+      ${isAdmin()&&!sql?`<button type="button" data-contact-io-tab="repair" class="${tab==="repair"?"is-active":""}" aria-current="${tab==="repair"?"page":"false"}"><span>05</span> Réparer l’encodage</button>`:""}
     </nav>
     ${tab==="import" ? `<section class="contact-io-workspace" aria-label="Importation">
-      <header class="contact-io-workspace-head"><div><h3>Importer des contacts</h3><p>Ajoutez un fichier CSV ou JSON. Pour les CSV, vérifiez les correspondances avant validation.</p></div><span class="contact-io-stat">${count} contacts actuels</span></header>
+      <header class="contact-io-workspace-head"><div><h3>Importer des contacts</h3><p>Ajoutez un fichier CSV ou JSON. Pour les CSV, vérifiez les correspondances avant validation.</p>${sql?`<p>Recette SQL : maximum 5 000 fiches et 8 Mio par lot. Un ID exact et non ambigu met à jour la fiche ; une ligne sans ID crée une nouvelle fiche. Aucun rapprochement automatique par nom.</p>`:""}</div><span class="contact-io-stat">${count} contacts actuels</span></header>
       ${contactImportStatus ? renderContactImportLoading() : ""}
       ${pendingContactImport ? renderContactImportMapping() : ""}
       <div class="contact-io-import-options">
@@ -5151,13 +5184,13 @@ function renderContactImportLoading() {
 }
 
 function renderContactForm(contact) {
-  const editableLists=normalizeSavedContactSearches(adminState.savedContactSearches).filter(item=>["manual","hybrid"].includes(item.listType));
+  const editableLists=sqlContactScreen.active?[]:normalizeSavedContactSearches(adminState.savedContactSearches).filter(item=>["manual","hybrid"].includes(item.listType));
   const listAccess=editableLists.length?`<div class="contact-add-to-list"><label>Ajouter à une liste<select data-contact-add-list><option value="">Choisir une liste…</option>${editableLists.map(item=>`<option value="${attr(item.id)}">${text(item.name)}</option>`).join("")}</select></label><button type="button" class="secondary-action compact" data-contact-add-to-list="${attr(contact.id)}">Ajouter</button></div>`:"";
   const localCases = adminState.permanenceRequests.filter((item) => item.contactId === contact.id);
   const links = localCases.map((item) => `<button type="button" data-open-contact-local-case="${attr(item.id)}">Dossier local · ${text(item.title)}</button>`).join("");
   const calendarLinks = (adminState.calendarEvents || []).filter((item) => item.contactIds?.includes(contact.id)).sort((a, b) => String(a.startAt).localeCompare(String(b.startAt))).map((item) => `<button type="button" data-open-contact-calendar-event="${attr(item.id)}">📅 ${text(formatDate(item.startAt))} · ${text(calendarTimeLabel(item.startAt))} — ${text(item.title)}</button>`).join("");
   const campaignLinks = (adminState.campaignEvents || []).filter((item) => item.participants?.some((participant) => participant.contactId === contact.id)).map((item) => `<button type="button" data-open-contact-campaign-event="${attr(item.id)}">🎟 ${text(formatDate(item.startAt))} — ${text(item.title)}</button>`).join("");
-  return `<form class="admin-form contact-detail-form" data-contact-update="${attr(contact.id)}"><div class="admin-detail-head"><div><h3>${text(contactDisplayName(contact))}</h3><p>${text(contact.id)}</p></div>${isContactDeceased(contact) ? `<span class="status-chip death-chip">Deces</span>` : ""}</div>${links ? `<section class="contact-linked-folders"><strong>Dossiers et taches lies</strong>${links}</section>` : ""}${calendarLinks ? `<section class="contact-linked-folders contact-linked-calendar"><strong>Événements de l’agenda liés</strong>${calendarLinks}</section>` : ""}${campaignLinks ? `<section class="contact-linked-folders"><strong>Événements de campagne (participant)</strong>${campaignLinks}</section>` : ""}${contact.institutionId ? `<div class="contact-institution-link"><strong>Institution associée :</strong> <button type="button" data-admin-section="institutions">Voir les institutions</button></div>` : ""}${listAccess}<div class="contact-form-grid">${contactFields().filter((field) => field.id !== "id").map((field) => renderContactInput(field, contact)).join("")}</div><div class="form-actions"><button class="primary-action" type="submit">Enregistrer</button><button class="secondary-action" type="button" data-contact-mark-death="${attr(contact.id)}">Marquer deces</button>${isAdmin() ? `<button class="secondary-action danger" type="button" data-delete-contact="${attr(contact.id)}">Supprimer le contact</button>` : ""}</div></form>`;
+  return `<form class="admin-form contact-detail-form" data-contact-update="${attr(contact.id)}"><div class="admin-detail-head"><div><h3>${text(contactDisplayName(contact))}</h3><p>${text(sqlContactScreen.active?(contact.sqlHistoricalId??"Identifiant historique absent"):contact.id)}</p></div>${isContactDeceased(contact) ? `<span class="status-chip death-chip">Deces</span>` : ""}</div>${links ? `<section class="contact-linked-folders"><strong>Dossiers et taches lies</strong>${links}</section>` : ""}${calendarLinks ? `<section class="contact-linked-folders contact-linked-calendar"><strong>Événements de l’agenda liés</strong>${calendarLinks}</section>` : ""}${campaignLinks ? `<section class="contact-linked-folders"><strong>Événements de campagne (participant)</strong>${campaignLinks}</section>` : ""}${contact.institutionId ? `<div class="contact-institution-link"><strong>Institution associée :</strong> <button type="button" data-admin-section="institutions">Voir les institutions</button></div>` : ""}${listAccess}<div class="contact-form-grid">${contactFields().filter((field) => field.id !== "id").map((field) => renderContactInput(field, contact)).join("")}</div><div class="form-actions"><button class="primary-action" type="submit">Enregistrer</button><button class="secondary-action" type="button" data-contact-mark-death="${attr(contact.id)}">Marquer deces</button>${isAdmin() ? `<button class="secondary-action danger" type="button" data-delete-contact="${attr(contact.id)}">Supprimer le contact</button>` : ""}</div></form>`;
 }
 
 function renderContactImportMapping() {
@@ -6649,6 +6682,7 @@ function contactPickerRoot(key) {
 
 function refreshContactSearchPicker(key, root = contactPickerRoot(key)) {
   if (!root) return;
+  if(sqlContactScreen.active)return sqlScreenPicker(key,root);
   const picker = adminFilters.contactPickers?.[key] || {};
   const query = String(picker.q || "");
   const searchMode = root.dataset.contactPickerMode || "default";
@@ -6961,6 +6995,7 @@ async function deletePermanence(id) {
 }
 
 function updateContact(id, form) {
+  if(sqlContactScreen.active)return sqlScreenSave(id,form);
   const contact = contactById(id);
   if (!contact) return;
   const previousState = { ...cloneAdminState(), localContacts: adminState.localContacts.map((item) => item.id === id ? { ...item, keywords: [...(item.keywords || [])], comments: [...(item.comments || [])] } : item) };
@@ -6992,6 +7027,7 @@ function contactValueFromForm(data, field) {
 }
 
 function createContact(form) {
+  if(sqlContactScreen.active)return sqlScreenCreate(form);
   const previousState = { ...cloneAdminState(), localContacts: adminState.localContacts.slice() };
   const data = new FormData(form);
   const now = new Date().toISOString();
@@ -7167,6 +7203,7 @@ function csvEscape(value = "") {
 }
 
 function exportContacts(format = "csv") {
+  if(sqlContactScreen.active)return sqlScreenExport(format);
   const scope=document.querySelector("input[name=contactExportScope]:checked")?.value||"all";
   const base=adminState.localContacts.filter(c=>c.entityType!=="institution");
   const subset=scope==="filtered"?filteredContacts():scope==="selected"?(isAllFilteredContactSelectionActive(contactSearchFilters())?filteredContacts():base.filter(c=>selectedContactIds.has(c.id))):base;
@@ -7373,6 +7410,7 @@ async function finishContactCsvImport(form) {
   if (!pendingContactImport) return;
   const data = new FormData(form);
   const mapping = pendingContactImport.headers.map((_, index) => String(data.get(`column-${index}`) || ""));
+  if(sqlContactScreen.active&&!confirm("Importer ce lot SQL ? Les ID exacts seront mis à jour ; les lignes sans ID créeront des fiches."))return;
   if (pendingContactImport.file) {
     contactImportStatus = {
       title: "Import des contacts en cours",
@@ -7425,6 +7463,8 @@ function mergeImportedContacts(contacts) {
 
 async function importContactsFile(file, format = "csv") {
   if (!file) return;
+  if(sqlContactScreen.active&&file.size>8388608){showToast("Fichier limité à 8 Mio en recette SQL.");return;}
+  if(sqlContactScreen.active&&format==="json")return sqlScreenImportJson(file);
   if (format === "csv") {
     contactImportStatus = {
       title: "Lecture des colonnes",
@@ -9021,6 +9061,10 @@ document.addEventListener("change",event=>{
   if(event.target.matches('[data-saved-list-builder] select, [data-saved-list-builder] input[name="sourceIds"]'))refreshSavedListBuilder(event.target.closest("[data-saved-list-builder]"));
 });
 document.addEventListener("click", async (event) => {
+  if(sqlContactScreen.active&&event.target.closest("[data-sql-death-retry]")){sqlContactScreen.refsError="";renderAdmin();return;}
+  if(sqlContactScreen.active&&event.target.closest("[data-death-letter], [data-death-response]")){showToast("Le suivi des courriers et leurs notes SQL ne sont pas encore raccordés.");return;}
+  if(sqlContactScreen.active&&event.target.closest("[data-sql-contact-retry]")){sqlContactScreen.key="";renderAdmin();return;}
+  if(sqlContactScreen.active&&event.target.closest("[data-contact-keyword-create]")){showToast("Créez le mot-clé depuis la fiche contact en recette SQL.");return;}
   beginAdminMutationSnapshot();
   if (event.target.closest("[data-bulk-shortcut]")) { contactIoTab = "update"; activeAdminSection = "contact-io"; renderAdmin(); return; }
   const contactCreateShortcut = event.target.closest("[data-contact-create-shortcut]");
@@ -9489,6 +9533,7 @@ document.addEventListener("click", async (event) => {
       // La session locale doit tout de meme etre fermee si le serveur ne repond plus.
     } finally {
       currentUserId = "";
+      sqlScreenReset();
       localStorage.removeItem(SESSION_KEY);
       adminApiLoaded = false;
       adminApiLoadRequested = false;
@@ -9655,6 +9700,7 @@ document.addEventListener("click", async (event) => {
 
   const openContact = event.target.closest("[data-open-contact]");
   if (openContact) {
+    if(sqlContactScreen.active&&!openContact.dataset.openContact.startsWith("sql-row:")){sqlScreenOpenReference(openContact.dataset.openContact);return;}
     selectedContactId = openContact.dataset.openContact;
     contactMobileDetailOpen = true;
     activeAdminSection = "contacts";
@@ -9903,6 +9949,7 @@ document.addEventListener("click", async (event) => {
   if (contactDeleteSearch) { deleteContactSearch(contactDeleteSearch.dataset.contactDeleteSearch); return; }
 
   if (event.target.closest("[data-contact-reset-filters]")) {
+    sqlContactScreen.exactOrdinal="";
     adminFilters.contacts = { perPage: contactSearchFilters().perPage, page: 1 };
     adminFilters.activeSavedContactSearchId = "";
     clearContactSelection();
@@ -9912,6 +9959,7 @@ document.addEventListener("click", async (event) => {
 
   const deleteContact = event.target.closest("[data-delete-contact]");
   if (deleteContact && isAdmin() && !contactDeletionBusy && confirm("Confirmer la suppression du contact ?")) {
+    if(sqlContactScreen.active){await sqlScreenRetire(deleteContact.dataset.deleteContact);return;}
     await deleteContactsWithProgress([deleteContact.dataset.deleteContact], "contact");
   }
 
@@ -10132,6 +10180,7 @@ document.addEventListener("click", async (event) => {
 
   const markDeath = event.target.closest("[data-contact-mark-death]");
   if (markDeath) {
+    if(sqlContactScreen.active){if(confirm("Marquer la fiche comme décédée et remplacer ses mots-clés ?"))await sqlScreenMarkDeath(markDeath.dataset.contactMarkDeath);return;}
     const contact = contactById(markDeath.dataset.contactMarkDeath);
     if (contact) {
       ensureDeathContactMetadata(contact, contact.deathDateApprox);
@@ -10209,7 +10258,7 @@ document.addEventListener("submit", async (event) => {
     const key = filter.dataset.adminFilter;
     const values = new FormData(filter, event.submitter);
     adminFilters[key] = Object.fromEntries(values.entries());
-    if (key === "contacts") { contactMobileDetailOpen=false; adminFilters.contacts.keywordIds = normalizedContactKeywordIds(values.getAll("keywordIds")); adminFilters.contacts.keywordExcludeIds = normalizedContactKeywordIds(values.getAll("keywordExcludeIds")); adminFilters.contacts.keywordMode = values.get("keywordMode") === "AND" ? "AND" : "OR"; adminFilters.contacts.extraRules=contactExtraRulesFromForm(filter); adminFilters.contacts.page = 1; adminFilters.activeSavedContactSearchId = ""; clearContactSelection(); }
+    if (key === "contacts") { if(event.submitter?.name!=="page")sqlContactScreen.exactOrdinal=""; contactMobileDetailOpen=false; adminFilters.contacts.keywordIds = normalizedContactKeywordIds(values.getAll("keywordIds")); adminFilters.contacts.keywordExcludeIds = normalizedContactKeywordIds(values.getAll("keywordExcludeIds")); adminFilters.contacts.keywordMode = values.get("keywordMode") === "AND" ? "AND" : "OR"; adminFilters.contacts.extraRules=contactExtraRulesFromForm(filter); adminFilters.contacts.page = event.submitter?.name==="page"?Math.max(1,Number(event.submitter.value)||1):1; adminFilters.activeSavedContactSearchId = ""; if(event.submitter?.name!=="page")clearContactSelection(); }
     renderAdmin();
     return;
   }
@@ -10631,6 +10680,7 @@ async function refreshSharedState() {
       const adminVersionData = await apiJson("admin.php?action=version");
       const remoteAdminVersion = String(adminVersionData.version || "");
       if (adminStateVersion && remoteAdminVersion && remoteAdminVersion !== adminStateVersion) {
+        if(sqlContactScreen.active&&sqlScreenDirty())return;
         await loadAdminStateFromApi();
       } else if (remoteAdminVersion) {
         adminStateVersion = remoteAdminVersion;

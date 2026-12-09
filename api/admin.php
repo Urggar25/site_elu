@@ -40,6 +40,10 @@ try {
     admin_error_response($error);
 }
 
+if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true && in_array($_GET['action'] ?? '', ['sql-metadata-rehearsal','sql-death-entity-rehearsal'],true)) {
+    json_response(['ok'=>false,'error'=>'Anciennes routes de recette désactivées.'],409);
+}
+
 function ensure_admin_state_table(): void
 {
     ensure_database_schema();
@@ -664,7 +668,7 @@ function admin_entity_read(PDO $database, string $path, bool $sqlDeath=false): ?
     return is_array($row) ? $row : null;
 }
 
-function write_admin_entity_updates(array $updates, array $user, string $operation, string $target, string $detail, bool $sqlDeath = false): void
+function write_admin_entity_updates(array $updates, array $user, string $operation, string $target, string $detail, bool $sqlDeath = false, ?string $expectedMetadataVersion = null): void
 {
     $allowedCollections = ['localContacts', 'specialLetters', 'deathCases', 'permanenceRequests'];
     if (!$updates || count($updates) > 6) {
@@ -683,6 +687,10 @@ function write_admin_entity_updates(array $updates, array $user, string $operati
         $lock = $database->query('SELECT id FROM ' . $stateTable . ' WHERE id = 1 FOR UPDATE');
         if (!$lock->fetchColumn()) throw new RuntimeException('Etat administration introuvable.');
         $lock->closeCursor();
+        if ($expectedMetadataVersion!==null) {
+            $current=(string)$database->query('SELECT CAST(UNIX_TIMESTAMP(updated_at) AS CHAR) FROM '.$stateTable.' WHERE id=1')->fetchColumn();
+            if (!hash_equals($current,$expectedMetadataVersion)) throw new ContactSqlRevisionConflict('Métadonnées modifiées, rechargez la page.');
+        }
         foreach ($updates as $update) {
             $collection = (string) ($update['collection'] ?? '');
             $id = clean_string($update['id'] ?? '', 160);
@@ -1116,6 +1124,147 @@ if (($_GET['action'] ?? '') === 'sql-death-entity-rehearsal') {
         json_response(['ok'=>false,'error'=>'Lot dossier décès invalide.'],400);
     } catch (Throwable $error) {
         json_response(['ok'=>false,'error'=>'Sauvegarde SQL de test indisponible.'],503);
+    }
+}
+
+// The existing screen has one opt-in storage authority in an isolated database.
+// Old clients cannot submit full-state or entity updates while this flag is set.
+if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true) {
+    require_once __DIR__.'/contact_sql_screen.php';
+    header('Cache-Control: private, no-store');
+    if (!contact_screen_enabled()) json_response(['ok'=>false,'error'=>'Configuration SQL de recette invalide.'],503);
+    $actor=require_moderator();
+    $method=$_SERVER['REQUEST_METHOD'] ?? '';
+    $route=$_GET['action'] ?? '';
+    if (empty($_SESSION['contact_screen_csrf'])) $_SESSION['contact_screen_csrf']=bin2hex(random_bytes(32));
+    $token=$_SESSION['contact_screen_csrf'];
+    session_write_close();
+    try {
+        $database=db();
+        contact_screen_ready($database);
+        if ($method==='GET' && $route==='version') {
+            $version=(string)$database->query('SELECT CAST(UNIX_TIMESTAMP(updated_at) AS CHAR) FROM migration_admin_metadata_v1 WHERE id=1')->fetchColumn();
+            json_response(['ok'=>true,'version'=>$version,'storage'=>'sql-screen']);
+        }
+        if ($method==='GET' && $route==='') {
+            $meta=contact_screen_state($database);
+            $keywords=$database->query('SELECT CONVERT(k.keyword_id USING utf8mb4) AS id,COUNT(*) AS total FROM migration_contact_keyword_v1 k JOIN migration_contacts_work_v1 c ON c.ordinal=k.ordinal JOIN migration_contact_search_v1 s ON s.ordinal=k.ordinal WHERE c.retired=0 AND s.institution=0 GROUP BY k.keyword_id')->fetchAll(PDO::FETCH_ASSOC);
+            json_response(['ok'=>true,'storage'=>'sql-screen','state'=>$meta['state'],'version'=>$meta['version'],'csrf'=>$token,'keywords'=>$keywords,
+                'permissions'=>['moderate'=>true,'publish'=>can_collaborate($actor),'admin'=>can_administer($actor)]]);
+        }
+        if ($method==='POST' && in_array($route,['import-contacts','import-contacts-json'],true)) {
+            if (!is_string($_SERVER['HTTP_X_CONTACT_SCREEN_TOKEN'] ?? null)||!hash_equals($token,$_SERVER['HTTP_X_CONTACT_SCREEN_TOKEN'])) json_response(['ok'=>false,'error'=>'Jeton de session invalide.'],403);
+            $file=$_FILES['file'] ?? [];
+            if (empty($file['tmp_name'])||!is_uploaded_file($file['tmp_name'])||($file['size'] ?? 0)>8388608) json_response(['ok'=>false,'error'=>'Fichier absent ou supérieur à 8 Mio.'],400);
+            $meta=contact_screen_state($database);
+            $rows=[];
+            if ($route==='import-contacts-json') {
+                $parsed=json_decode(file_get_contents($file['tmp_name']),true,64,JSON_THROW_ON_ERROR);
+                $rows=$parsed['localContacts'] ?? $parsed;
+                if (!is_array($rows)||!array_is_list($rows)) throw new InvalidArgumentException('Liste JSON invalide.');
+            } else {
+                $mapping=json_decode((string)($_POST['mapping'] ?? '[]'),true,8,JSON_THROW_ON_ERROR);
+                if (!is_array($mapping)||!array_is_list($mapping)||count($mapping)>150) throw new InvalidArgumentException('Mapping invalide.');
+                $fields=contact_screen_fields($meta['state'])+['id'=>'text'];
+                $handle=fopen($file['tmp_name'],'rb');
+                if (!$handle) throw new InvalidArgumentException('CSV illisible.');
+                try {
+                    $header=fgetcsv($handle,0,';','"','');
+                    $delimiter=';';
+                    if (is_array($header)&&count($header)===1&&str_contains((string)$header[0],',')) {
+                        rewind($handle);$header=fgetcsv($handle,0,',','"','');$delimiter=',';
+                    }
+                    if (!$header||count($mapping)!==count($header)) throw new InvalidArgumentException('Mapping incompatible.');
+                    foreach ($mapping as $field) if (!is_string($field)||($field!==''&&!isset($fields[$field]))) throw new InvalidArgumentException('Colonne invalide.');
+                    while (($row=fgetcsv($handle,0,$delimiter,'"',''))!==false) {
+                        $record=[];
+                        foreach ($mapping as $index=>$field) {
+                            if ($field==='') continue;
+                            $v=contact_import_clean_text((string)($row[$index] ?? ''));
+                            if ($v==='') continue;
+                            $type=$fields[$field];
+                            if ($field==='keywords'||$type==='multilist') $v=array_values(array_filter(array_map('trim',preg_split('/[,;]/',$v)?:[]),'strlen'));
+                            elseif ($type==='boolean') $v=in_array(strtolower($v),['1','oui','yes','true','vrai','x'],true);
+                            elseif ($type==='number') {
+                                $n=str_replace(',','.',$v);
+                                if (!is_numeric($n)) throw new InvalidArgumentException('Nombre invalide.');
+                                $v=$n+0;
+                            }
+                            $record[$field]=$v;
+                        }
+                        if ($record) $rows[]=$record;
+                        if (count($rows)>5000) throw new InvalidArgumentException('Lot trop volumineux.');
+                    }
+                } finally {fclose($handle);}
+            }
+            $result=contact_screen_import($database,$rows,$actor);
+            json_response(['ok'=>true]+$result);
+        }
+        if ($method!=='POST' || $route!=='sql-screen') json_response(['ok'=>false,'error'=>'Cette action historique est désactivée pendant la recette SQL.'],409);
+        if (!is_string($_SERVER['HTTP_X_CONTACT_SCREEN_TOKEN'] ?? null)||!hash_equals($token,$_SERVER['HTTP_X_CONTACT_SCREEN_TOKEN'])) json_response(['ok'=>false,'error'=>'Jeton de session invalide.'],403);
+        if (strtolower(trim(explode(';',$_SERVER['CONTENT_TYPE'] ?? '')[0]))!=='application/json') json_response(['ok'=>false,'error'=>'Type invalide.'],415);
+        $raw=file_get_contents('php://input',false,null,0,33554433);
+        if ($raw===false||strlen($raw)>33554432) json_response(['ok'=>false,'error'=>'Requête trop volumineuse.'],413);
+        $input=json_decode($raw,true,32,JSON_THROW_ON_ERROR);
+        if (!is_array($input)) throw new InvalidArgumentException('Requête invalide.');
+        if (($input['action'] ?? '')!=='metadata-changes' && strlen($raw)>1048576) json_response(['ok'=>false,'error'=>'Requête trop volumineuse.'],413);
+        if (($input['action'] ?? '')==='metadata-changes') {
+            if (!is_array($input['changes'] ?? null)||!is_string($input['version'] ?? null)) throw new InvalidArgumentException('Données compactes invalides.');
+            $operation=clean_string($input['operation'] ?? 'mise a jour',80);
+            if (in_array($operation,['delete','user-role','user-disable','user-reset-password'],true)&&!can_administer($actor)) json_response(['ok'=>false,'error'=>'Action réservée aux administrateurs.'],403);
+            if (in_array($operation,['publish','unpublish','validate'],true)&&!can_collaborate($actor)) json_response(['ok'=>false,'error'=>'Action réservée aux collaborateurs.'],403);
+            $activity=['id'=>bin2hex(random_bytes(12)),'userId'=>$actor['id'],
+                'userName'=>trim(($actor['first_name'] ?? '').' '.($actor['last_name'] ?? '')) ?: $actor['login'],
+                'action'=>$operation,'target'=>clean_string($input['target'] ?? '',120),
+                'detail'=>clean_string($input['detail'] ?? '',500),'createdAt'=>gmdate('c')];
+            $version=sql_screen_save_independent($database,$input['changes'],$input['version'],$activity);
+            json_response(['ok'=>true,'verified'=>true,'version'=>$version]);
+        }
+        if (($input['action'] ?? '')==='lookup') {
+            json_response(['ok'=>true,'rows'=>contact_screen_lookup($database,$input['ids'] ?? [])]);
+        }
+        if (($input['action'] ?? '')==='death-entity') {
+            require_once __DIR__.'/contact_sql_admin_bridge.php';
+            if (!is_array($input['entityUpdates'] ?? null)||!is_string($input['version'] ?? null)) throw new InvalidArgumentException('Dossier ou version invalide.');
+            contact_sql_death_batch($input['entityUpdates']);
+            write_admin_entity_updates($input['entityUpdates'],$actor,clean_string($input['operation'] ?? 'mise a jour',80),'dossier deces','SQL',true,$input['version']);
+            $version=(string)$database->query('SELECT CAST(UNIX_TIMESTAMP(updated_at) AS CHAR) FROM migration_admin_metadata_v1 WHERE id=1')->fetchColumn();
+            json_response(['ok'=>true,'verified'=>true,'version'=>$version]);
+        }
+        if (($input['action'] ?? '')==='page') {
+            $database->beginTransaction();
+            $meta=contact_screen_state($database);
+            $result=contact_screen_page($database,$input['filters'] ?? [],$meta['state']);
+            $database->commit();
+            json_response(['ok'=>true,'storage'=>'sql-screen','version'=>$meta['version']]+$result);
+        }
+        if (($input['action'] ?? '')==='export') {
+            $database->beginTransaction();
+            $meta=contact_screen_state($database);
+            [$file,$format,$count]=contact_screen_export($database,$input,$meta['state']);
+            $database->commit();
+            header('Content-Type: '.($format==='csv'?'text/csv':'application/json').'; charset=utf-8');
+            header('Content-Disposition: attachment; filename="contacts-locaux.'.$format.'"');
+            header('X-Content-Type-Options: nosniff');
+            header('X-Contact-Count: '.$count);
+            $stat=fstat($file);
+            if ($stat) header('Content-Length: '.$stat['size']);
+            fpassthru($file);
+            fclose($file);
+            exit;
+        }
+        if (($input['action'] ?? '')==='retire'&&!can_administer($actor)) json_response(['ok'=>false,'error'=>'Suppression réservée aux administrateurs.'],403);
+        $result=contact_screen_mutate($database,$input,$actor);
+        json_response(['ok'=>true,'verified'=>true]+$result);
+    } catch (ContactSqlRevisionConflict | ContactSqlProtected | SqlAdminMetadataConflict $e) {
+        if (isset($database)&&$database->inTransaction()) $database->rollBack();
+        json_response(['ok'=>false,'error'=>$e->getMessage()],409);
+    } catch (InvalidArgumentException | JsonException | TypeError $e) {
+        if (isset($database)&&$database->inTransaction()) $database->rollBack();
+        json_response(['ok'=>false,'error'=>'Critères ou champs SQL invalides.'],400);
+    } catch (Throwable $e) {
+        if (isset($database)&&$database->inTransaction()) $database->rollBack();
+        json_response(['ok'=>false,'error'=>'Stockage SQL de recette indisponible.'],503);
     }
 }
 

@@ -1,0 +1,24 @@
+<?php
+declare(strict_types=1);
+require __DIR__.'/../api/contact_sql_screen.php';
+function screen_assert(bool $ok,string $label): void {if (!$ok) throw new RuntimeException($label);}
+$meta=['contactFields'=>[['id'=>'customFlag','type'=>'boolean'],['id'=>'deletedField','type'=>'text']],'deletedContactFields'=>['deletedField'],
+    'calendarEvents'=>[['contactIds'=>['FAKE_A','FAKE_B']]]];
+$plan=contact_screen_plan(['q'=>'fictif','keywordIds'=>['art','education'],'keywordMode'=>'AND','keywordExcludeIds'=>['deces'],
+    'rules'=>[['field'=>'firstName','op'=>'starts_with','value'=>'elo'],['field'=>'customFlag','op'=>'contains','value'=>'true']],
+    'fieldJoinMode'=>'OR','activityKind'=>'calendar','selectedOrdinals'=>['3','5'],'sortBy'=>'city','sortOrder'=>'desc'],$meta);
+screen_assert(str_contains($plan['from'],'c.retired=0'),'Retired rows');
+screen_assert(str_contains($plan['from'],'s.deceased=0'),'Deceased rows');
+screen_assert(substr_count($plan['from'],'?')===count($plan['args']),'Placeholder count');
+screen_assert(in_array('elo%',$plan['args'],true),'Prefix escape');
+screen_assert(str_contains($plan['order'],'DESC'),'Sorting');
+screen_assert(contact_screen_like('A_%!')==='A!_!%!!','LIKE escape');
+screen_assert(contact_screen_slug(' A_B ')==='a-b','Slug');
+foreach (['deletedField','id','name"'] as $field) {
+    $rejected=false;
+    try {contact_screen_plan(['rules'=>[['field'=>$field,'op'=>'contains','value'=>'a']]],$meta);}
+    catch (InvalidArgumentException $e) {$rejected=true;}
+    screen_assert($rejected,'Unsafe field not rejected');
+}
+screen_assert(contact_screen_activity($meta,'calendar')===['FAKE_A','FAKE_B'],'Activity');
+echo "Contact SQL plan tests OK\n";

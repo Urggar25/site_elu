@@ -1,0 +1,294 @@
+/* Adapter for the existing Contacts view. Never stores partial SQL rows in adminState.localContacts. */
+const sqlContactScreen = {refs:new Map(),refsPending:false,refsError:"",exactOrdinal:"",active:false, csrf:"", page:null, key:"", pending:false, error:"", request:0, keywords:[], baseline:null, busy:false};
+function sqlScreenReset() {
+  Object.assign(sqlContactScreen,{active:false,csrf:"",page:null,key:"",pending:false,error:"",keywords:[],baseline:null,busy:false});
+  sqlContactScreen.request++;sqlContactScreen.refs.clear();sqlContactScreen.refsPending=false;sqlContactScreen.refsError="";sqlContactScreen.exactOrdinal="";
+}
+function sqlScreenUseState(data) {
+  const first=!sqlContactScreen.active;
+  sqlContactScreen.active=true;
+  sqlContactScreen.csrf=String(data.csrf||"");
+  sqlContactScreen.keywords=Array.isArray(data.keywords)?data.keywords:[];
+  sqlContactScreen.key="";sqlContactScreen.page=null;sqlContactScreen.pending=false;sqlContactScreen.error="";
+  sqlContactScreen.request++;sqlContactScreen.refs.clear();sqlContactScreen.refsPending=false;sqlContactScreen.refsError="";
+  if(first){activeAdminSection="contacts";selectedContactId="";clearContactSelection();adminFilters.activeSavedContactSearchId="";}
+}
+function sqlScreenFilterPayload(filters) {
+  const fields=new Map(contactFields().map(f=>[f.id,f]));
+  const rule=(field,op,value)=>{
+    const raw=String(value??"").trim();
+    const special=["before","after"].includes(op)||(op==="contains"&&(fields.get(field)?.type==="boolean"||(field==="birthDate"&&/^\d+(?:\s*-\s*\d+)?$/.test(raw))));
+    return {field,op,value:special?raw:normalizeName(raw)};
+  };
+  return {q:normalizeName(filters.q||""),includeDeceased:!!filters.includeDeceased,
+    keywordIds:filters.keywordIds||[],keywordExcludeIds:filters.keywordExcludeIds||[],keywordMode:filters.keywordMode,
+    rules:[...Object.entries(filters.fields||{}).filter(([id])=>fields.has(id)).map(([id,v])=>rule(id,filters.ops?.[id]||"contains",v)),
+      ...normalizeContactExtraRules(filters.extraRules).map(r=>rule(r.field,r.op,r.value))],
+    fieldJoinMode:filters.fieldJoinMode,activityKind:filters.activityKind,sortBy:filters.sortBy,sortOrder:filters.sortOrder,
+    page:filters.page,perPage:filters.perPage};
+}
+async function sqlScreenRequest(input) {
+  const response=await fetch(API_BASE+"/admin.php?action=sql-screen",{method:"POST",credentials:"include",
+    headers:{"Content-Type":"application/json","X-Contact-Screen-Token":sqlContactScreen.csrf},body:JSON.stringify(input)});
+  const data=await response.json().catch(()=>({}));
+  if(response.status===401){expireCurrentSession();throw new Error("Session expirée.");}
+  if(!response.ok||data.ok!==true)throw new Error(data.error||"Requête SQL indisponible.");
+  return data;
+}
+function sqlScreenRow(row) {
+  // The ordinal is only a selection key in this frozen working database; never write it into a business reference.
+  const contact=synchronizeContactIdentity({...row.contact});
+  synchronizeDeathKeyword(contact);
+  return {...contact,id:"sql-row:"+row.ordinal,sqlHistoricalId:row.historicalId,sqlOrdinal:String(row.ordinal),sqlRevision:String(row.revision)};
+}
+function sqlScreenPage(filters) {
+  const payload=sqlScreenFilterPayload(filters);
+  if(sqlContactScreen.exactOrdinal)payload.selectedOrdinals=[sqlContactScreen.exactOrdinal];
+  const key=JSON.stringify(payload);
+  if(sqlContactScreen.key!==key){
+    const request=++sqlContactScreen.request;
+    sqlContactScreen.key=key;sqlContactScreen.page=null;sqlContactScreen.pending=true;sqlContactScreen.error="";
+    sqlScreenRequest({action:"page",filters:payload}).then(data=>{
+      if(!sqlContactScreen.active||request!==sqlContactScreen.request)return;
+      sqlContactScreen.page={...data,rows:(data.rows||[]).map(sqlScreenRow)};
+    }).catch(error=>{
+      if(!sqlContactScreen.active||request!==sqlContactScreen.request)return;
+      sqlContactScreen.error=error.message;
+    }).finally(()=>{
+      if(!sqlContactScreen.active||request!==sqlContactScreen.request)return;
+      sqlContactScreen.pending=false;
+      if(activeAdminSection==="contacts"&&adminApiLoaded)renderAdmin();
+    });
+  }
+  return sqlContactScreen.page||{rows:[],total:0,people:0,page:filters.page};
+}
+function sqlScreenRememberForm() {
+  if(!sqlContactScreen.active)return;
+  const form=document.querySelector("#admin-view [data-contact-update]");
+  if(!form){sqlContactScreen.baseline=null;return;}
+  const values=sqlScreenFormValues(form);
+  sqlContactScreen.baseline={key:form.dataset.contactUpdate,values};
+}
+function sqlScreenFormValues(form,creating=false) {
+  const data=new FormData(form),values={};
+  contactFields().filter(f=>f.id!=="id"&&(!creating||!["deathDateApprox","emailCampaignStatus"].includes(f.id))).forEach(field=>{
+    values[field.id]=contactValueFromForm(data,field);
+  });
+  return values;
+}
+function sqlScreenDirty() {
+  if(!sqlContactScreen.active)return false;
+  const form=document.querySelector("#admin-view [data-contact-update]");
+  if(form&&sqlContactScreen.baseline?.key===form.dataset.contactUpdate)
+    return JSON.stringify(sqlScreenFormValues(form))!==JSON.stringify(sqlContactScreen.baseline.values);
+  const create=document.querySelector("#admin-view [data-contact-create]");
+  if(create) return [...new FormData(create).entries()].some(([key,value])=>key!=="country"&&String(value||"").trim()!=="");
+  return false;
+}
+function sqlScreenReceipt() {
+  return crypto.randomUUID().replace(/-/g,"");
+}
+async function sqlScreenMutate(input,form=null) {
+  if(sqlContactScreen.busy)return false;
+  sqlContactScreen.busy=true;adminStateSaveCount++;
+  const buttons=form?[...form.querySelectorAll("button[type=submit]")]:[];
+  buttons.forEach(b=>b.disabled=true);
+  try{
+    const data=await sqlScreenRequest({...input,receipt:sqlScreenReceipt()});
+    if(data.verified!==true)throw new Error("Écriture non confirmée.");
+    if(input.action==="create"){
+      selectedContactId="sql-row:"+data.ordinal;
+      adminFilters.contacts={page:1,perPage:contactSearchFilters().perPage};
+      activeAdminSection="contacts";
+    }
+    if(input.action==="retire"){selectedContactId="";selectedContactIds.delete("sql-row:"+input.ordinal);}
+    await loadAdminStateFromApi();
+    stateSyncChannel?.postMessage({type:"admin",version:adminStateVersion});
+    showToast(input.action==="retire"?"Fiche retirée et vérifiée.":"Fiche enregistrée et vérifiée en SQL.");
+    return true;
+  }catch(error){showToast(error.message+" — vérifiez avant de recommencer.");return false;}
+  finally{sqlContactScreen.busy=false;adminStateSaveCount=Math.max(0,adminStateSaveCount-1);buttons.forEach(b=>b.disabled=false);}
+}
+function sqlScreenSave(id,form) {
+  const contact=contactById(id);
+  if(!contact||sqlContactScreen.baseline?.key!==id){showToast("Rechargez la fiche avant de la modifier.");return;}
+  const fields=sqlScreenFormValues(form),old=sqlContactScreen.baseline.values;
+  const patch=Object.fromEntries(Object.entries(fields).filter(([key,v])=>JSON.stringify(v)!==JSON.stringify(old[key])));
+  if(!Object.keys(patch).length){showToast("Aucune modification.");return;}
+  return sqlScreenMutate({action:"edit",ordinal:contact.sqlOrdinal,revision:contact.sqlRevision,fields:patch},form);
+}
+function sqlScreenCreate(form) {
+  const fields=sqlScreenFormValues(form,true);
+  if(!String(fields.lastName||"").trim()){showToast("Renseignez le nom du contact.");return;}
+  return sqlScreenMutate({action:"create",fields},form);
+}
+function sqlScreenRetire(id) {
+  const c=contactById(id);
+  if(!c||!isAdmin())return;
+  return sqlScreenMutate({action:"retire",ordinal:c.sqlOrdinal,revision:c.sqlRevision});
+}
+function sqlScreenMarkDeath(id) {
+  const c=contactById(id);if(!c)return;
+  return sqlScreenMutate({action:"edit",ordinal:c.sqlOrdinal,revision:c.sqlRevision,fields:{keywords:["décès"]}});
+}
+function sqlScreenKeywordChoices() {
+  const choices=new Map(normalizeKeywords(adminState.contactKeywords||[]).map(word=>[slugify(word.id||word.label),{...word,id:slugify(word.id||word.label),legacy:false,count:0}]));
+  for(const row of sqlContactScreen.keywords){
+    const id=String(row.id||"");if(!id||id==="item")continue;
+    const item=choices.get(id)||{id,label:id,color:"#708199",legacy:true};
+    choices.set(id,{...item,count:Number(row.total)||0});
+  }
+  return [...choices.values()].sort((a,b)=>a.label.localeCompare(b.label,"fr",{sensitivity:"base"}));
+}
+function sqlScreenSectionAllowed(section) {
+  return ["contacts","contact-io","death","documents","mail-templates","mobile-menu","parliament","activity","users"].includes(section);
+}
+
+async function sqlScreenExport(format) {
+  if(sqlContactScreen.busy||!["csv","json"].includes(format))return;
+  const scope=document.querySelector("input[name=contactExportScope]:checked")?.value||"all";
+  let filters={includeDeceased:true,keywordIds:[],keywordExcludeIds:[],rules:[]};
+  if(scope==="filtered"||(scope==="selected"&&isAllFilteredContactSelectionActive(contactSearchFilters())))filters=sqlScreenFilterPayload(contactSearchFilters());
+  else if(scope==="selected"){
+    if(!selectedContactIds.size){showToast("Sélection vide.");return;}
+    filters.selectedOrdinals=[...selectedContactIds].map(id=>{
+      if(!/^sql-row:\d+$/.test(id))throw new Error("Sélection SQL invalide.");
+      return id.slice(8);
+    });
+  }
+  sqlContactScreen.busy=true;
+  const buttons=[...document.querySelectorAll("[data-contact-export]")];
+  buttons.forEach(b=>b.disabled=true);
+  try{
+    const response=await fetch(API_BASE+"/admin.php?action=sql-screen",{method:"POST",credentials:"include",
+      headers:{"Content-Type":"application/json","X-Contact-Screen-Token":sqlContactScreen.csrf},
+      body:JSON.stringify({action:"export",format,filters,headers:contactFields().map(f=>f.id)})});
+    if(response.status===401){expireCurrentSession();throw new Error("Session expirée.");}
+    if(!response.ok||!response.headers.get("Content-Disposition")?.includes("attachment")){
+      const data=await response.json().catch(()=>({}));throw new Error(data.error||"Export SQL indisponible.");
+    }
+    const blob=await response.blob();
+    const length=response.headers.get("Content-Length");
+    if(length&&blob.size!==Number(length))throw new Error("Export incomplet.");
+    const url=URL.createObjectURL(blob),link=document.createElement("a");
+    link.href=url;link.download="contacts-locaux."+format;document.body.append(link);link.click();link.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+    showToast((response.headers.get("X-Contact-Count")||"")+" contacts exportés.");
+  }catch(error){showToast(error.message);}
+  finally{sqlContactScreen.busy=false;buttons.forEach(b=>b.disabled=false);}
+}
+
+async function sqlScreenImportJson(file) {
+  if(sqlContactScreen.busy||!confirm("Importer ce lot JSON dans la copie SQL ? Les ID exacts seront mis à jour ; les lignes sans ID créeront des fiches."))return;
+  sqlContactScreen.busy=true;adminStateSaveCount++;
+  try {
+    const data=new FormData();data.append("file",file);
+    const result=await adminFileApiRequest("import-contacts-json",data);
+    if(result.verified!==true)throw new Error("Import non confirmé.");
+    await loadAdminStateFromApi();
+    showToast(result.imported+" fiche(s) importée(s), "+result.created+" créée(s), "+result.edited+" modifiée(s).");
+  }catch(error){showToast(error.message+" — vérifiez avant de recommencer.");}
+  finally{sqlContactScreen.busy=false;adminStateSaveCount=Math.max(0,adminStateSaveCount-1);}
+}
+
+function sqlScreenRefRow(row) {
+  const c=sqlScreenRow(row);
+  return {...c,id:row.linkId};
+}
+function sqlScreenRefIds() {
+  const ids=new Set();
+  for(const item of adminState.deathCases||[]){
+    if(item.deceasedId)ids.add(item.deceasedId);
+    for(const relative of item.relatives||[])if(relative.contactId)ids.add(relative.contactId);
+  }
+  return [...ids];
+}
+function sqlScreenEnsureDeathRefs() {
+  const missing=sqlScreenRefIds().filter(id=>!sqlContactScreen.refs.has(id));
+  if(!missing.length)return true;
+  if(sqlContactScreen.refsPending||sqlContactScreen.refsError)return false;
+  sqlContactScreen.refsPending=true;
+  const generation=sqlContactScreen.request;
+  (async()=>{
+    if(missing.length>10000)throw new Error("Trop de références pour la recette ; chargement interrompu.");
+    for(let i=0;i<missing.length;i+=200){
+      const ids=missing.slice(i,i+200),data=await sqlScreenRequest({action:"lookup",ids});
+      if(!sqlContactScreen.active||generation!==sqlContactScreen.request)return;
+      const found=new Map((data.rows||[]).map(row=>[row.linkId,sqlScreenRefRow(row)]));
+      for(const id of ids)sqlContactScreen.refs.set(id,found.get(id)||null);
+    }
+  })().catch(error=>{if(generation===sqlContactScreen.request)sqlContactScreen.refsError=error.message;})
+  .finally(()=>{
+    if(!sqlContactScreen.active||generation!==sqlContactScreen.request)return;
+    sqlContactScreen.refsPending=false;
+    if(activeAdminSection==="death")renderAdmin();
+  });
+  return false;
+}
+async function sqlScreenPicker(key,root) {
+  const picker=adminFilters.contactPickers?.[key]||{},selectedId=String(picker.selectedId||root.querySelector("[data-contact-picker-value]")?.value||"");
+  const selectedContact=contactById(selectedId),mode=root.dataset.contactPickerMode||"default",fields=contactPickerSearchFilters(picker),query=String(picker.q||"");
+  const signature=JSON.stringify({fields,query,selectedId});
+  root.dataset.sqlPickerSignature=signature;
+  const results=root.querySelector(".contact-picker-results"),selected=root.querySelector(".contact-picker-selected");
+  if(selected)selected.innerHTML=renderContactPickerSelected(selectedContact);
+  if(!results)return;
+  const hasSearch=mode==="death"?contactPickerHasSearch(fields):normalizeName(query).length>=2;
+  if(!hasSearch){results.innerHTML=renderContactPickerResultArea(key,selectedContact?[selectedContact]:[],selectedId,mode==="death"?fields:query);return;}
+  results.innerHTML="<small>Recherche SQL…</small>";
+  const filters={includeDeceased:mode==="death",linkOnly:true,page:1,perPage:100,rules:[],keywordIds:[],keywordExcludeIds:[]};
+  if(mode==="death"){
+    if(normalizeName(fields.firstName).length>=2)filters.rules.push({field:"firstName",op:"contains",value:normalizeName(fields.firstName)});
+    if(normalizeName(fields.name).length>=2)filters.pickerName=normalizeName(fields.name);
+    if(normalizeName(fields.city).length>=2)filters.pickerCity=normalizeName(fields.city);
+  }else filters.q=normalizeName(query);
+  try{
+    const data=await sqlScreenRequest({action:"page",filters});
+    if(!root.isConnected||root.dataset.sqlPickerSignature!==signature)return;
+    const excluded=new Set(contactPickerExcludeIds(root));
+    const matches=(data.rows||[]).filter(row=>row.linkId&&!excluded.has(row.linkId)).slice(0,25).map(sqlScreenRefRow);
+    for(const contact of matches)sqlContactScreen.refs.set(contact.id,contact);
+    const combined=selectedContact&&!matches.some(c=>c.id===selectedId)?[selectedContact,...matches]:matches;
+    results.innerHTML=renderContactPickerResultArea(key,combined,selectedId,mode==="death"?fields:query);
+  }catch(error){if(root.isConnected&&root.dataset.sqlPickerSignature===signature)results.textContent=error.message;}
+}
+function sqlScreenOpenReference(id) {
+  const contact=sqlContactScreen.refs.get(id);
+  if(!contact){showToast("Référence absente ou ambiguë.");return;}
+  sqlContactScreen.exactOrdinal=contact.sqlOrdinal;
+  selectedContactId="sql-row:"+contact.sqlOrdinal;
+  adminFilters.contacts={page:1,perPage:25,includeDeceased:"1"};
+  clearContactSelection();activeAdminSection="contacts";contactMobileDetailOpen=true;renderAdmin();
+}
+async function sqlScreenSaveDeath(updates,operation,previousState) {
+  if(sqlContactScreen.busy)return false;
+  sqlContactScreen.busy=true;adminStateSaveCount++;
+  try {
+    const cleaned=updates.map(update=>{
+      if(update.collection==="localContacts")return {...update,value:{id:update.id,deathDateApprox:update.value.deathDateApprox||""}};
+      const old=previousState?.deathCases?.find(row=>row.id===update.lookupId);
+      return old?{...update,expectedUpdatedAt:old.updatedAt||""}:update;
+    });
+    const data=await sqlScreenRequest({action:"death-entity",entityUpdates:cleaned,operation,version:adminStateVersion});
+    if(data.verified!==true)throw new Error("Dossier non vérifié.");
+    await loadAdminStateFromApi();
+    stateSyncChannel?.postMessage({type:"admin",version:adminStateVersion});
+    showToast("Dossier enregistré et vérifié en SQL.");return true;
+  }catch(error){
+    if(previousState)adminState=normalizeAdminState(previousState);
+    await loadAdminStateFromApi();showToast(error.message);return false;
+  }finally{sqlContactScreen.busy=false;adminStateSaveCount=Math.max(0,adminStateSaveCount-1);}
+}
+
+const sqlScreenIndependentKeys=new Set(["documents","documentFolders","mailTemplates","mobileAdminMenu","parliamentWork"]);
+async function sqlScreenSaveMetadata(payload,version=adminStateVersion) {
+  if(!payload||!payload.changes||payload.state||payload.entityUpdates)throw new Error("Cette sauvegarde n'est pas encore raccordée au SQL.");
+  const entries=Object.entries(payload.changes);
+  if(entries.some(([key])=>!sqlScreenIndependentKeys.has(key)))throw new Error("Collection non raccordée au SQL.");
+  if(!entries.length)return {ok:true,verified:true,version};
+  const data=await sqlScreenRequest({action:"metadata-changes",changes:payload.changes,version,
+    operation:payload.operation,target:payload.target,detail:payload.detail});
+  if(data.verified!==true||!data.version)throw new Error("Sauvegarde SQL non confirmée.");
+  adminStateVersion=String(data.version);
+  return data;
+}
