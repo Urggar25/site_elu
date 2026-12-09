@@ -2,7 +2,7 @@ const STORAGE_KEY = "emeric-salmon-site-v3";
 const SESSION_KEY = "emeric-salmon-current-user";
 const ADMIN_STORAGE_KEY = "emeric-salmon-admin-v2";
 const LEGACY_STORAGE_KEYS = ["emeric-sallmon-site-v3", "emeric-salmon-site-v2", "emeric-salmon-admin-v1"];
-const ASSET_VERSION = "20261209-sql-screen-v3";
+const ASSET_VERSION = "20261209-sql-screen-v4";
 const API_BASE = "api";
 const EVENT_PHOTO_FOLDER_ID = "photos-evenements";
 const IS_LOCAL_MODE = ["localhost", "127.0.0.1", ""].includes(window.location.hostname) || window.location.protocol === "file:";
@@ -2554,7 +2554,7 @@ function renderAdmin() {
   mountSpreadsheetEditor();
   sqlScreenRememberForm();
   if(sqlContactScreen.active){document.querySelectorAll("[data-contact-picker]").forEach(root=>sqlScreenPicker(root.dataset.contactPicker,root));const search=document.querySelector("[data-campaign-major-search]");if(search&&search.value.trim().length>=2){const entry=campaignMajorEventRecord(selectedCampaignMajorEventId),results=document.querySelector("[data-campaign-major-results]");if(entry&&results)sqlScreenBusinessSearch(search,results,(entry.participants||[]).map(row=>row.contactId),"campaign");}}
-  if (activeAdminSection === "saved-contact-searches" && !sqlContactScreen.active) {
+  if (activeAdminSection === "saved-contact-searches") {
     hydrateSavedContactStats(document.querySelector("#admin-view .saved-contact-searches"));
     refreshSavedListBuilder(document.querySelector("[data-saved-list-builder]"));
   }
@@ -2567,7 +2567,7 @@ function renderAdmin() {
 function renderAdminView() {
   if (!adminApiLoaded) return renderAdminDatabaseRequired();
   if(sqlContactScreen.active&&!sqlScreenSectionAllowed(activeAdminSection))return `<section class="admin-panel"><h2>Parcours SQL non raccordé</h2><p>Cette rubrique ne peut pas écrire dans le JSON pendant la recette.</p><button class="secondary-action" data-admin-section="contacts">Retour aux contacts</button></section>`;
-  if(sqlContactScreen.active&&["calendar","campaign-events","permanence","team"].includes(activeAdminSection)&&!sqlScreenEnsureDeathRefs())return `<section class="admin-panel"><h2>Références contacts SQL</h2><p>${text(sqlContactScreen.refsError||"Chargement des références…")}</p>${sqlContactScreen.refsError?`<button type="button" class="secondary-action" data-sql-death-retry>Réessayer</button>`:""}</section>`;
+  if(sqlContactScreen.active&&["calendar","campaign-events","permanence","team","saved-contact-searches"].includes(activeAdminSection)&&!sqlScreenEnsureDeathRefs())return `<section class="admin-panel"><h2>Références contacts SQL</h2><p>${text(sqlContactScreen.refsError||"Chargement des références…")}</p>${sqlContactScreen.refsError?`<button type="button" class="secondary-action" data-sql-death-retry>Réessayer</button>`:""}</section>`;
   if (activeAdminSection === "dashboard") return renderDashboard();
   if (activeAdminSection === "team") return renderTeam();
   if (activeAdminSection === "permanence") return renderPermanence();
@@ -3877,7 +3877,7 @@ function renderSavedListBuilder(searches) {
   const available=searches.filter(item=>item.id!==edit?.id);
   const selected=(ids,kind)=>ids.map(id=>{
     const c=contactById(id);
-    return c?'<span class="saved-list-member" data-list-member="'+attr(id)+'" data-list-kind="'+attr(kind)+'"><input type="hidden" name="'+attr(kind)+'Ids" value="'+attr(id)+'" /><span>'+text(contactDisplayName(c))+'</span><button type="button" data-list-remove-member aria-label="Retirer '+attr(contactDisplayName(c))+'">×</button></span>':"";
+    return (c||sqlContactScreen.active)?'<span class="saved-list-member" data-list-member="'+attr(id)+'" data-list-kind="'+attr(kind)+'"><input type="hidden" name="'+attr(kind)+'Ids" value="'+attr(id)+'" /><span>'+text(c?contactDisplayName(c):'Référence indisponible : '+id)+'</span><button type="button" data-list-remove-member aria-label="Retirer '+attr(c?contactDisplayName(c):id)+'">×</button></span>':"";
   }).join("");
   return `<section class="saved-list-builder-panel"><header><div><h3>${edit?"Modifier la liste":"Créer une liste spéciale"}</h3><p>Prévisualisez les membres avant d’enregistrer. Les contacts de la base ne sont jamais modifiés.</p></div>${edit?'<button type="button" class="secondary-action compact" data-list-cancel-edit>Annuler</button>':""}</header>
     <form data-saved-list-builder>
@@ -3929,6 +3929,7 @@ function savedListFromBuilder(form) {
   if(type==="hybrid"&&!base)return {error:"Choisissez une liste de départ.",item,searches};
   if(deps.some(id=>!searches.some(entry=>entry.id===id)))return {error:"Une liste source est introuvable.",item,searches};
   if(savedListWouldCycle(item.id,deps,searches))return {error:"Cette modification créerait une dépendance circulaire.",item,searches};
+  if(sqlContactScreen.active)return {error:"",contacts:[],item,searches};
   const preview=savedListPreview(item,[...searches.filter(entry=>entry.id!==item.id),item]);
   return {...preview,item,searches};
 }
@@ -3941,6 +3942,7 @@ function refreshSavedListBuilder(form) {
   form.querySelector("[data-list-exclude]").hidden=type!=="hybrid";
   const result=savedListFromBuilder(form);
   const el=form.querySelector("[data-list-preview]");
+  if(sqlContactScreen.active&&!result.error){sqlScreenListPreview(form,result);return result;}
   if(el)el.textContent=result.error?"⚠ "+result.error:result.contacts.length+" contact(s) dans cette liste · "+result.contacts.slice(0,5).map(contactDisplayName).join(" · ")+(result.contacts.length>5?"…":"");
   return result;
 }
@@ -3952,6 +3954,7 @@ function updateSavedListContactSuggestions(input) {
   if(!root)return;
   if(!q){root.innerHTML="";return;}
   const current=new Set([...form.querySelectorAll('[name="'+kind+'Ids"]')].map(el=>el.value));
+  if(sqlContactScreen.active)return sqlScreenListSuggestions(input,root,current,kind);
   const matches=adminState.localContacts.filter(c=>c.entityType!=="institution"&&!current.has(c.id)&&contactSearchText(c).includes(q)).slice(0,12);
   root.innerHTML=matches.map(c=>'<button type="button" data-list-add-member="'+attr(c.id)+'" data-list-kind="'+kind+'">'+text(contactDisplayName(c))+' <small>'+text(c.city||"")+'</small></button>').join("")||"<small>Aucun contact trouvé.</small>";
 }
@@ -3975,7 +3978,7 @@ function saveSpecialContactList(form) {
   savedListEditorId="";
   adminFilters.activeSavedContactSearchId=result.item.id;
   saveAdminState(existing?"modification":"creation","recherche contact enregistree",result.item.name);
-  showToast("Liste enregistrée : "+result.contacts.length+" contact(s).");
+  if(!sqlContactScreen.active)showToast("Liste enregistrée : "+result.contacts.length+" contact(s).");
 }
 function addContactToSavedList(contactId,listId) {
   const searches=normalizeSavedContactSearches(adminState.savedContactSearches),list=searches.find(item=>item.id===listId);
@@ -4026,6 +4029,7 @@ function renderSavedContactSearches({ standalone = false } = {}) {
 // This deliberately avoids touching persistent state, filtering logic or app initialization.
 function hydrateSavedContactStats(root) {
   if (!root) return;
+  if(sqlContactScreen.active)return sqlScreenListStats(root);
   const elements = [...root.querySelectorAll("[data-saved-contact-stats]")];
   if (!elements.length) return;
   const memo=new Map();
@@ -4097,6 +4101,7 @@ function loadContactSearch(id) {
   contactMobileDetailOpen=false;
   const item = normalizeSavedContactSearches(adminState.savedContactSearches).find((entry) => entry.id === id);
   if (!item) return;
+  if(sqlContactScreen.active)sqlContactScreen.exactOrdinal="";
   // Une recherche enregistrée reste dynamique : la sélection précédente ne doit pas contaminer la nouvelle liste.
   clearContactSelection();
   adminFilters.contacts = (item.sourceIds?.length||item.isSnapshot||["manual","hybrid"].includes(item.listType)) ? { perPage: 100, page: 1 } : { ...item.filters, page: 1 };
@@ -5077,8 +5082,8 @@ function renderContacts() {
         ${renderContactFilterChips(filters)}
         ${renderContactPagination({ ...filters, page }, total)}
       </form>
-      <div class="contact-search-quick-actions" ${sql?"hidden":""}>${adminFilters.activeSavedContactSearchId?`<span class="contact-current-search">Recherche enregistrée active</span>`:""}<button type="button" class="secondary-action compact" data-contact-save-search>Enregistrer la recherche</button><button type="button" class="secondary-action compact" data-admin-section="saved-contact-searches">Gérer mes listes</button></div>
-      <div class="contact-saved-popover-wrap" ${sql?"hidden":""}>
+      <div class="contact-search-quick-actions">${adminFilters.activeSavedContactSearchId?`<span class="contact-current-search">Recherche enregistrée active</span>`:""}<button type="button" class="secondary-action compact" data-contact-save-search>Enregistrer la recherche</button><button type="button" class="secondary-action compact" data-admin-section="saved-contact-searches">Gérer mes listes</button></div>
+      <div class="contact-saved-popover-wrap">
         <button type="button" class="secondary-action compact contact-saved-toggle" data-contact-saved-toggle aria-expanded="false" aria-controls="contact-saved-popover">Recherches sauvegardées (${normalizeSavedContactSearches(adminState.savedContactSearches).length}) ▾</button>
         <div id="contact-saved-popover" class="contact-saved-popover" hidden></div>
       </div>
@@ -9932,14 +9937,18 @@ document.addEventListener("click", async (event) => {
   const contactLoadSearch = event.target.closest("[data-contact-load-search]");
   if (contactLoadSearch) { loadContactSearch(contactLoadSearch.dataset.contactLoadSearch); return; }
   const peopleExport=event.target.closest("[data-contact-export-people]");
+  if(peopleExport&&sqlContactScreen.active){showToast("Export Excel SQL par personne non encore raccordé.");return;}
   if(peopleExport){exportSavedContactPeople(peopleExport.dataset.contactExportPeople);return;}
   const freezeSearch=event.target.closest("[data-contact-freeze-search]");
+  if(freezeSearch&&sqlContactScreen.active){showToast("Création de listes figées SQL non encore raccordée.");return;}
   if(freezeSearch){freezeSavedContactSearch(freezeSearch.dataset.contactFreezeSearch);return;}
   const favoriteSearch=event.target.closest("[data-contact-favorite-search]");
   if(favoriteSearch){favoriteSavedContactSearch(favoriteSearch.dataset.contactFavoriteSearch);return;}
   const keywordExport = event.target.closest("[data-contact-export-keywords]");
+  if(keywordExport&&sqlContactScreen.active){showToast("Export Excel SQL par mot-clé non encore raccordé.");return;}
   if (keywordExport) { exportSavedContactByKeyword(keywordExport.dataset.contactExportKeywords); return; }
   const searchExport = event.target.closest("[data-contact-export-search]");
+  if(searchExport&&sqlContactScreen.active){showToast("Export Excel SQL par adresse non encore raccordé.");return;}
   if (searchExport) { exportSavedContactSearch(searchExport.dataset.contactExportSearch); return; }
   if (event.target.closest("[data-contact-merge-searches]")) { mergeSavedContactSearches(); return; }
   const contactUpdateSearch = event.target.closest("[data-contact-update-search]");
