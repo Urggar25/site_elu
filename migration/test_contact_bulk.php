@@ -266,8 +266,8 @@ bulk_assert($count['total'] === 3 && !isset($count['rows']), 'Comptage seul');
 bulk_assert(contact_bulk_dispatch($db, ['action' => 'bulk-rows', 'id' => 'M1', 'fields' => ['email'], 'after' => '4'], $moderator)['rows'][0]['ordinal'] === '5', 'Page suivante');
 bulk_throws(fn() => contact_bulk_dispatch($db, ['action' => 'bulk-rows', 'id' => 'M1', 'fields' => ['a-b'], 'after' => '0'], $moderator), InvalidArgumentException::class, 'Champ invalide refusé');
 $frozen = contact_bulk_dispatch($db, ['action' => 'bulk-list', 'receipt' => $receipt(), 'name' => 'Mail — figée', 'snapshot' => true, 'scope' => ['filters' => ['savedListId' => 'M1', 'includeDeceased' => true]]], $moderator);
-$snapshot = $meta()['savedContactSearches'][0];
-bulk_assert($frozen['created'] === true && $snapshot['isSnapshot'] === true && $snapshot['snapshotIds'] === ['C2', 'C4', 'C5'] && !isset($snapshot['listType']), 'Liste figée');
+$frozenList = $meta()['savedContactSearches'][0];
+bulk_assert($frozen['created'] === true && $frozenList['isSnapshot'] === true && $frozenList['snapshotIds'] === ['C2', 'C4', 'C5'] && !isset($frozenList['listType']), 'Liste figée');
 bulk_assert(contact_bulk_dispatch($db, ['action' => 'bulk-rows', 'id' => $frozen['id'], 'fields' => ['email'], 'after' => '0', 'countOnly' => true], $moderator)['total'] === 3, 'Liste figée relue');
 
 // Institutions: directory, mayor change, deputies import, reorganisation.
