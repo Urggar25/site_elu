@@ -175,3 +175,16 @@ async function sqlScreenExport(format) {
   }catch(error){showToast(error.message);}
   finally{sqlContactScreen.busy=false;buttons.forEach(b=>b.disabled=false);}
 }
+
+async function sqlScreenImportJson(file) {
+  if(sqlContactScreen.busy||!confirm("Importer ce lot JSON dans la copie SQL ? Les ID exacts seront mis à jour ; les lignes sans ID créeront des fiches."))return;
+  sqlContactScreen.busy=true;adminStateSaveCount++;
+  try {
+    const data=new FormData();data.append("file",file);
+    const result=await adminFileApiRequest("import-contacts-json",data);
+    if(result.verified!==true)throw new Error("Import non confirmé.");
+    await loadAdminStateFromApi();
+    showToast(result.imported+" fiche(s) importée(s), "+result.created+" créée(s), "+result.edited+" modifiée(s).");
+  }catch(error){showToast(error.message+" — vérifiez avant de recommencer.");}
+  finally{sqlContactScreen.busy=false;adminStateSaveCount=Math.max(0,adminStateSaveCount-1);}
+}
