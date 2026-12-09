@@ -10,6 +10,8 @@ trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/data"
 "$php" --syntax-check "$here/../api/contact_sql_preview.php"
 "$php" "$here/../tests/contact-sql-read.test.php" --plans >"$work/plans.json"
+"$php" --syntax-check "$here/../api/contact_sql_write_model.php"
+"$php" "$here/../tests/contact-sql-write.test.php" --plan >"$work/write-plan.json"
 "$base/scripts/mariadb-install-db" --no-defaults --basedir="$base" --datadir="$work/data" \
     --auth-root-authentication-method=normal --skip-test-db >"$work/init.log" 2>&1 || {
     cat "$work/init.log" >&2; exit 1;
@@ -40,6 +42,35 @@ for name, plan in json.loads((w/"plans.json").read_text()).items():
         sql.append("SET %s = %s;" % (args[-1], str(v) if type(v) is int else lit(v)))
     sql.append("EXECUTE preview%s;\nDEALLOCATE PREPARE preview;" %
                ((" USING "+",".join(args)) if args else ""))
+write_plan = json.loads((w/"write-plan.json").read_text())
+sql += [(here/"contacts_write_rehearsal.sql").read_text(),
+        "SET @update_sql=%s;" % lit(write_plan["sql"]),
+        "PREPARE mutate FROM @update_sql;",
+        "SET @payload=%s, @ordinal=%d, @revision=%d;" % (lit(write_plan["args"][0]), *write_plan["args"][1:]),
+        "START TRANSACTION;",
+        "SET @before = (SELECT payload FROM migration_contacts_work_v1 WHERE ordinal=1 FOR UPDATE);",
+        "EXECUTE mutate USING @payload,@ordinal,@revision;",
+        "SET @won = ROW_COUNT();",
+        """INSERT INTO migration_contacts_journal_v1 (ordinal,before_revision,before_payload,after_payload_sha256)
+           SELECT ordinal,1,@before,SHA2(payload,256) FROM migration_contacts_work_v1 WHERE ordinal=1;""",
+        "COMMIT;",
+        "EXECUTE mutate USING @payload,@ordinal,@revision;",
+        "SET @stale = ROW_COUNT();",
+        "START TRANSACTION;",
+        "SET @payload = %s, @revision = 2;" % lit('"must not persist"'),
+        "EXECUTE mutate USING @payload,@ordinal,@revision;",
+        "ROLLBACK;",
+        """SELECT @won, @stale, revision,
+           HEX(JSON_UNQUOTE(JSON_EXTRACT(c.payload,'$.notes'))),
+           JSON_EXTRACT(c.payload,'$.unused.x'),
+           (SELECT COUNT(*) FROM migration_contacts_journal_v1),
+           BINARY m.payload = BINARY j.before_payload,
+           BINARY SHA2(c.payload,256) = BINARY j.after_payload_sha256
+           INTO OUTFILE '%s'
+           FROM migration_contacts_work_v1 c
+           JOIN migration_contacts_v1 m ON m.ordinal=c.ordinal
+           JOIN migration_contacts_journal_v1 j ON j.ordinal=c.ordinal
+           WHERE c.ordinal=1;""" % (w/"write.tsv")]
 (w/"fixture.sql").write_text("\n".join(sql)+"\n")
 PY
 "$base/bin/mariadbd" --no-defaults --bootstrap --basedir="$base" --datadir="$work/data" \
@@ -60,4 +91,7 @@ assert keys("ordinal")==[3] and json.loads(read("ordinal")[0][1])["zip"]=="00321
 meta=json.loads(read("metadata")[0][0])
 assert "localContacts" not in meta and meta["deathCases"][0]["deceasedId"]=="ID_A"
 print("MariaDB rehearsal: prepared page, accent/literal prefix, ambiguous ID, ordinal and metadata OK")
+write=(w/"write.tsv").read_text().strip().split("\t")
+assert write==["1","0","2","Écrit\nen deux lignes".encode().hex().upper(),"[]","1","1","1"],write
+print("MariaDB write fixture: one winner, stale revision rejected, rollback and mirror untouched")
 PY

@@ -84,3 +84,22 @@ campagnes, tâches, listes enregistrées et institutions. Une ambiguïté doit �
 résolue sans supprimer de fiche ; ne jamais choisir arbitrairement le dernier
 identifiant historique. Rejouer l'audit après modification des fonctions de
 normalisation ou si une nouvelle photographie est utilisée.
+
+## Écriture transactionnelle sur copie de répétition
+
+`contacts_write_rehearsal.sql` crée une copie de travail séparée du miroir et
+du JSON source. Le modèle PHP refuse toute base dont le nom ne finit pas par
+`_migration`. Il accepte uniquement le téléphone, le mobile, l'email et les
+notes pour une fiche désignée par ordinal. La version attendue empêche une
+écriture tardive d'écraser une modification plus récente. Le verrou, la
+modification ciblée, la vérification des valeurs et le journal sont dans la même
+transaction. Le journal contient la fiche précédente : mêmes restrictions
+d'accès et de sauvegarde que pour les contacts. Il ne rend pas à lui seul un
+retour arrière global sûr après bascule.
+
+L'écriture n'est reliée à aucun endpoint. Les changements d'identité, les
+créations, suppressions, dossiers liés, import et export restent à adapter. Le
+test `rehearse_read_model.sh` exerce le SQL sur MariaDB 12.3.4 (révision
+périmée, conservation du miroir et annulation de transaction) et couvre le
+comportement PHP sur une connexion simulée. Tester encore les sessions,
+connexions concurrentes PDO et workflows complets en environnement restauré.
