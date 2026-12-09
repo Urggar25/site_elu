@@ -40,6 +40,10 @@ try {
     admin_error_response($error);
 }
 
+if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true && in_array($_GET['action'] ?? '', ['sql-metadata-rehearsal','sql-death-entity-rehearsal'],true)) {
+    json_response(['ok'=>false,'error'=>'Anciennes routes de recette désactivées.'],409);
+}
+
 function ensure_admin_state_table(): void
 {
     ensure_database_schema();
@@ -1158,6 +1162,22 @@ if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true) {
             $database->commit();
             json_response(['ok'=>true,'storage'=>'sql-screen','version'=>$meta['version']]+$result);
         }
+        if (($input['action'] ?? '')==='export') {
+            $database->beginTransaction();
+            $meta=contact_screen_state($database);
+            [$file,$format,$count]=contact_screen_export($database,$input,$meta['state']);
+            $database->commit();
+            header('Content-Type: '.($format==='csv'?'text/csv':'application/json').'; charset=utf-8');
+            header('Content-Disposition: attachment; filename="contacts-locaux.'.$format.'"');
+            header('X-Content-Type-Options: nosniff');
+            header('X-Contact-Count: '.$count);
+            $stat=fstat($file);
+            if ($stat) header('Content-Length: '.$stat['size']);
+            fpassthru($file);
+            fclose($file);
+            exit;
+        }
+        if (($input['action'] ?? '')==='retire'&&!can_administer($actor)) json_response(['ok'=>false,'error'=>'Suppression réservée aux administrateurs.'],403);
         $result=contact_screen_mutate($database,$input,$actor);
         json_response(['ok'=>true,'verified'=>true]+$result);
     } catch (ContactSqlRevisionConflict | ContactSqlProtected $e) {
