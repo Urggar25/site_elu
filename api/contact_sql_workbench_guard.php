@@ -13,6 +13,7 @@ function contact_workbench_boot(): void
     if (is_file($private)) {
         require_once $private;
     }
+    if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true) { http_response_code(404); exit; }
     if (!contact_workbench_enabled(
         defined('SITE_SQL_CONTACT_WORKBENCH') ? SITE_SQL_CONTACT_WORKBENCH : false,
         defined('DB_NAME') ? DB_NAME : null
