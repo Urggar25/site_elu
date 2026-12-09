@@ -90,7 +90,10 @@ $run(['action' => 'lock']);
 
 // 4
 $caught = $run(['action' => 'catchup']);
-mig_assert($caught['contacts'] === 9 && $caught['changedPositions'] === 2, 'Rattrapage');
+// MariaDB may re-serialize every element when JSON_SET rewrites the document: at least the two real changes.
+mig_assert($caught['verified'] === true && $caught['contacts'] === 9 && $caught['changedPositions'] >= 2, 'Rattrapage : '.json_encode($caught));
+mig_assert(json_decode((string)$db->query('SELECT payload FROM migration_contacts_work_v1 WHERE ordinal=3')->fetchColumn(), true)['city'] === 'Gray'
+    && json_decode((string)$db->query('SELECT payload FROM migration_contacts_work_v1 WHERE ordinal=9')->fetchColumn(), true)['id'] === 'C9', 'Fiches rattrapées');
 
 // 5: projection with the legacy client functions, as the browser does, then server checks.
 $rows = [];
