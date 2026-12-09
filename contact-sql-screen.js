@@ -141,7 +141,7 @@ function sqlScreenKeywordChoices() {
   return [...choices.values()].sort((a,b)=>a.label.localeCompare(b.label,"fr",{sensitivity:"base"}));
 }
 function sqlScreenSectionAllowed(section) {
-  return ["contacts","contact-io","death"].includes(section);
+  return ["contacts","contact-io","death","documents","mail-templates","mobile-menu","parliament","activity","users"].includes(section);
 }
 
 async function sqlScreenExport(format) {
@@ -278,4 +278,17 @@ async function sqlScreenSaveDeath(updates,operation,previousState) {
     if(previousState)adminState=normalizeAdminState(previousState);
     await loadAdminStateFromApi();showToast(error.message);return false;
   }finally{sqlContactScreen.busy=false;adminStateSaveCount=Math.max(0,adminStateSaveCount-1);}
+}
+
+const sqlScreenIndependentKeys=new Set(["documents","documentFolders","mailTemplates","mobileAdminMenu","parliamentWork"]);
+async function sqlScreenSaveMetadata(payload,version=adminStateVersion) {
+  if(!payload||!payload.changes||payload.state||payload.entityUpdates)throw new Error("Cette sauvegarde n'est pas encore raccordée au SQL.");
+  const entries=Object.entries(payload.changes);
+  if(entries.some(([key])=>!sqlScreenIndependentKeys.has(key)))throw new Error("Collection non raccordée au SQL.");
+  if(!entries.length)return {ok:true,verified:true,version};
+  const data=await sqlScreenRequest({action:"metadata-changes",changes:payload.changes,version,
+    operation:payload.operation,target:payload.target,detail:payload.detail});
+  if(data.verified!==true||!data.version)throw new Error("Sauvegarde SQL non confirmée.");
+  adminStateVersion=String(data.version);
+  return data;
 }
