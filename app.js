@@ -2325,6 +2325,8 @@ function renderCommuneDatalist() {
   targets.forEach(target => { if (target.innerHTML !== html) target.innerHTML = html; });
 }
 
+let publicMapGeometryCache = null;
+
 function renderMap() {
   const target = document.querySelector("#haute-saone-map");
   if (!target) return;
@@ -2338,9 +2340,12 @@ function renderMap() {
     target.innerHTML = `<div class="map-fallback" style="transform:scale(${mapZoom})">${communes.map((commune, index) => `<button type="button" class="map-pin ${normalizeName(commune) === normalizeName(selectedCommune) ? "is-active" : ""}" style="left:${15 + (index * 19) % 70}%;top:${20 + (index * 23) % 60}%" data-commune="${attr(commune)}">${text(commune)}</button>`).join("") || `<p class="empty-state">Carte des communes indisponible.</p>`}</div>`;
     return;
   }
-  const bounds = geoBounds(communesGeojson.features);
   const width = 1000;
   const height = 780;
+  if (publicMapGeometryCache?.source !== communesGeojson) {
+    const bounds = geoBounds(communesGeojson.features);
+    publicMapGeometryCache = { source: communesGeojson, paths: communesGeojson.features.map(feature => ({ name: feature.properties?.nom || "", path: geoPath(feature.geometry, bounds, width, height) })) };
+  }
   const postCounts = new Map();
   mapItems.forEach((item) => {
     const key = normalizeName(item.commune || "");
@@ -2352,13 +2357,13 @@ function renderMap() {
     const start = [248, 211, 211], end = [18, 57, 102];
     return `rgb(${start.map((channel, index) => Math.round(channel + (end[index] - channel) * ratio)).join(",")})`;
   };
-  const paths = communesGeojson.features.map((feature) => {
-    const name = feature.properties?.nom || "";
+  const selectedKey = normalizeName(selectedCommune);
+  const paths = publicMapGeometryCache.paths.map(({name, path}) => {
     const key = normalizeName(name);
     const count = postCounts.get(key) || 0;
-    const selected = normalizeName(selectedCommune) === key;
+    const selected = selectedKey === key;
     const color = mapGradientEnabled ? heatColor(count) : count > 0 ? "#2d6fb6" : "#f8d3d3";
-    return `<path class="commune-shape heatmap-shape ${selected ? "is-selected" : ""}" style="fill:${attr(color)}" d="${attr(geoPath(feature.geometry, bounds, width, height))}" data-commune="${attr(name)}"><title>${text(name)} · ${count} événement(s)</title></path>`;
+    return `<path class="commune-shape heatmap-shape ${selected ? "is-selected" : ""}" style="fill:${attr(color)}" d="${attr(path)}" data-commune="${attr(name)}"><title>${text(name)} · ${count} événement(s)</title></path>`;
   }).join("");
   const legend = mapGradientEnabled ? `<span>Jamais</span><i class="heatmap-gradient"></i><span>Souvent</span>` : `<span><i class="map-legend-swatch is-unvisited"></i> Aucun événement</span><span><i class="map-legend-swatch is-visited"></i> Avec événement</span>`;
   target.innerHTML = `<div class="public-heatmap-legend">${legend}</div><svg viewBox="0 0 ${width} ${height}" style="transform:scale(${mapZoom})" role="img" aria-label="Carte de fréquentation des communes de Haute-Saône"><g>${paths}</g></svg>`;
@@ -3402,7 +3407,8 @@ function contactKeywordChoices() {
     const id = slugify(word.id || word.label);
     if(id !== "item")choices.set(id,{id,label:word.label,color:word.color,legacy:false});
   });
-  (adminState.localContacts || []).filter(contact=>contact.entityType!=="institution").forEach(contact=>{
+  (adminState.localContacts || []).forEach(contact=>{
+    if (contact.entityType === "institution") return;
     const seen=new Set();
     contactKeywordValues(contact).forEach(label=>{
       const id=slugify(label);
