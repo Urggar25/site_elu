@@ -657,7 +657,7 @@ function admin_entity_read(PDO $database, string $path): ?array
 
 function write_admin_entity_updates(array $updates, array $user, string $operation, string $target, string $detail): void
 {
-    $allowedCollections = ['localContacts', 'specialLetters', 'deathCases'];
+    $allowedCollections = ['localContacts', 'specialLetters', 'deathCases', 'permanenceRequests'];
     if (!$updates || count($updates) > 6) {
         json_response(['ok' => false, 'error' => 'Mise a jour ciblee invalide.'], 400);
     }
@@ -984,6 +984,9 @@ function delete_admin_contacts_by_ids(array $submittedIds, array $user): array
 }
 
 $user = require_moderator();
+// Authentication and schema initialization are complete. Release the session lock
+// so a large administrative response cannot block other requests from this user.
+if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
 
 if ($_SERVER['REQUEST_METHOD'] === 'GET') {
     if (($_GET['action'] ?? '') === 'version') {
