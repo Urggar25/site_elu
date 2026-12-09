@@ -405,3 +405,16 @@ l'action. Une fiche ne devient institution que par la réorganisation
 (administrateur) et sort alors des personnes (`institution=1`). Pas de
 sauvegarde JSON complète en mode SQL : chaque fiche est journalisée avant
 écriture.
+
+## Dossiers décès et courriers en mode SQL
+
+`api/contact_sql_letters.php` (action `letter-mark`) enregistre « courrier
+généré » et « réponse reçue » pour un proche d'un dossier décès ou un courrier
+spécial : le statut est recalculé côté serveur à partir de la version affichée
+(`updatedAt`), et la note (ou le commentaire de réponse) est ajoutée à la fiche
+du destinataire dans la même transaction, journalisée. Un destinataire dont
+l'identifiant historique est en double est refusé ; un destinataire retiré ne
+reçoit pas de note. Les courriers spéciaux, modèles Word et relations passent
+par `metadata-changes` ; les dossiers décès n'y sont acceptés que pour le
+renommage d'une relation ou la réaffectation d'un modèle supprimé, tout le
+reste passe par `death-entity`.

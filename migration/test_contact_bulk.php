@@ -50,6 +50,7 @@ echo "Contact SQL bulk rules OK\n";
 require __DIR__.'/../api/contact_sql_excel.php';
 require __DIR__.'/../api/contact_sql_mail.php';
 require __DIR__.'/../api/contact_sql_institutions.php';
+require __DIR__.'/../api/contact_sql_letters.php';
 foreach ([
     ["DUPONT", "Jean", "Lure", "city", "[\"dupont\",\"jean\",\"lure\"]"],
     ["D'ARTAGNAN-Été", "  Jean-Pierre  Marie", "Saint-Étienne", "city", "[\"d artagnan ete\",\"jean pierre\",\"saint etienne\"]"],
@@ -299,6 +300,44 @@ $migrated = ['action' => 'inst-apply', 'kind' => 'migration', 'receipt' => $rece
 bulk_throws(fn() => $inst($migrated, $moderator), ContactSqlProtected::class, 'Réorganisation réservée');
 $inst($migrated, $admin);
 bulk_assert((int)$db->query('SELECT institution FROM migration_contact_search_v1 WHERE ordinal=4')->fetchColumn() === 1 && $payload(4)['entityType'] === 'institution' && $institution('mairie-gray')['legacyContactId'] === 'C4', 'Fiche institutionnelle séparée des personnes');
+
+// Letters: generated / response received, with the recipient's note in the same transaction.
+$db->prepare("UPDATE migration_admin_metadata_v1 SET state_json=JSON_SET(state_json,'$.deathCases',JSON_EXTRACT(?,'$'),'$.specialLetters',JSON_EXTRACT(?,'$')) WHERE id=1")->execute([
+    json_encode([['id' => 'DX', 'deceasedId' => 'C5', 'updatedAt' => 'u0', 'relatives' => [['id' => 'R1', 'contactId' => 'C2', 'relation' => 'fils', 'templateId' => 'T1'], ['id' => 'R2', 'contactId' => 'DUP', 'relation' => 'fille']]]], JSON_THROW_ON_ERROR),
+    json_encode([['id' => 'S1', 'contactId' => 'C2', 'title' => 'Invitation', 'updatedAt' => 's0', 'sentAt' => '', 'responseStatus' => 'pending']], JSON_THROW_ON_ERROR)]);
+$letter = static fn(array $input) => contact_letter_dispatch($db, ['action' => 'letter-mark'] + $input, $moderator);
+$r2 = $revision(2);
+$sent = ['receipt' => $receipt(), 'collection' => 'deathCases', 'id' => 'DX', 'relativeId' => 'R1', 'event' => 'sent', 'base' => 'u0', 'note' => 'Condoléances pour fils DUPONT Paul'];
+bulk_assert($letter($sent)['noted'] === true, 'Courrier décès enregistré');
+$case = $meta()['deathCases'][0];
+bulk_assert($case['relatives'][0]['sentAt'] !== '' && $case['relatives'][0]['responseStatus'] === 'pending' && $case['updatedAt'] !== 'u0', 'Proche marqué envoyé');
+bulk_assert($revision(2) === $r2 + 1 && str_ends_with($payload(2)['notes'], 'Condoléances pour fils DUPONT Paul'), 'Note ajoutée à la fiche');
+bulk_assert($letter($sent)['replayed'] === true && $revision(2) === $r2 + 1, 'Courrier rejoué sans double note');
+bulk_throws(fn() => $letter(['receipt' => $receipt()] + $sent), ContactSqlRevisionConflict::class, 'Courrier périmé refusé');
+bulk_throws(fn() => $letter(['receipt' => $receipt(), 'relativeId' => 'R2', 'base' => $case['updatedAt']] + $sent), ContactSqlProtected::class, 'Destinataire ambigu refusé');
+bulk_assert(($meta()['deathCases'][0]['relatives'][1]['sentAt'] ?? '') === '', 'Rien écrit pour le destinataire ambigu');
+$comments = count($payload(2)['comments'] ?? []);
+$letter(['receipt' => $receipt(), 'collection' => 'specialLetters', 'id' => 'S1', 'event' => 'response', 'base' => 's0', 'note' => 'Reponse recue au courrier special "Invitation"']);
+$special = $meta()['specialLetters'][0];
+$last = $payload(2)['comments'];
+bulk_assert($special['responseStatus'] === 'answered' && $special['respondedAt'] !== '' && end($last)['body'] === 'Reponse recue au courrier special "Invitation"' && count($payload(2)['comments']) === $comments + 1, 'Réponse et commentaire');
+$letter(['receipt' => $receipt(), 'collection' => 'specialLetters', 'id' => 'S1', 'event' => 'response', 'base' => $special['updatedAt'], 'note' => 'x']);
+bulk_assert($meta()['specialLetters'][0]['responseStatus'] === 'none' && count($payload(2)['comments']) === $comments + 1, 'Réponse annulée sans commentaire');
+// Relation renamed / template removed: only those fields of the cases may change through metadata-changes.
+$version = static fn(): string => (string)$db->query('SELECT CAST(UNIX_TIMESTAMP(updated_at) AS CHAR) FROM migration_admin_metadata_v1 WHERE id=1')->fetchColumn();
+$activity = ['id' => 'a', 'userId' => 1, 'userName' => 'Fictif', 'action' => 'modification', 'target' => 'relation deces', 'detail' => '', 'createdAt' => gmdate('c')];
+$cases = $meta()['deathCases'];
+$cases[0]['relatives'][0]['relation'] = 'garçon';
+sql_screen_save_independent($db, ['deathCases' => $cases, 'deathRelationOptions' => ['garçon', 'fille']], $version(), $activity);
+bulk_assert($meta()['deathCases'][0]['relatives'][0]['relation'] === 'garçon', 'Relation renommée dans les dossiers');
+$cases[0]['deceasedId'] = 'C2';
+bulk_throws(fn() => sql_screen_save_independent($db, ['deathCases' => $cases], $version(), $activity), InvalidArgumentException::class, 'Dossier décès protégé');
+$letters = $meta()['specialLetters'];
+$letters[] = ['id' => 'S2', 'contactId' => 'DUP', 'title' => 'x', 'updatedAt' => 'z'];
+bulk_throws(fn() => sql_screen_save_independent($db, ['specialLetters' => $letters], $version(), $activity), InvalidArgumentException::class, 'Courrier vers référence ambiguë refusé');
+$letters[1]['contactId'] = 'C2';
+sql_screen_save_independent($db, ['specialLetters' => $letters], $version(), $activity);
+bulk_assert(count($meta()['specialLetters']) === 2, 'Courrier spécial créé');
 
 // Historical sources untouched.
 bulk_assert((string)$db->query('SELECT SHA2(GROUP_CONCAT(payload ORDER BY ordinal),256) FROM migration_contacts_v1')->fetchColumn() === $snapshot, 'Miroir inchangé');

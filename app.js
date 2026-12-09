@@ -2,7 +2,7 @@ const STORAGE_KEY = "emeric-salmon-site-v3";
 const SESSION_KEY = "emeric-salmon-current-user";
 const ADMIN_STORAGE_KEY = "emeric-salmon-admin-v2";
 const LEGACY_STORAGE_KEYS = ["emeric-sallmon-site-v3", "emeric-salmon-site-v2", "emeric-salmon-admin-v1"];
-const ASSET_VERSION = "20261209-sql-inst-v1";
+const ASSET_VERSION = "20261209-sql-letters-v1";
 const API_BASE = "api";
 const EVENT_PHOTO_FOLDER_ID = "photos-evenements";
 const IS_LOCAL_MODE = ["localhost", "127.0.0.1", ""].includes(window.location.hostname) || window.location.protocol === "file:";
@@ -2586,7 +2586,10 @@ function renderAdminView() {
     if(sqlContactScreen.active&&!sqlScreenEnsureDeathRefs())return `<section class="admin-panel"><h2>Dossiers décès</h2><p>${text(sqlContactScreen.refsError||"Chargement des références SQL…")}</p>${sqlContactScreen.refsError?`<button type="button" class="secondary-action" data-sql-death-retry>Réessayer</button>`:""}</section>`;
     return renderDeath();
   }
-  if (activeAdminSection === "special-letters") return renderSpecialLetters();
+  if (activeAdminSection === "special-letters") {
+    if(sqlContactScreen.active&&!sqlScreenEnsureDeathRefs())return `<section class="admin-panel"><h2>Courriers spéciaux</h2><p>${text(sqlContactScreen.refsError||"Chargement des références SQL…")}</p>${sqlContactScreen.refsError?`<button type="button" class="secondary-action" data-sql-death-retry>Réessayer</button>`:""}</section>`;
+    return renderSpecialLetters();
+  }
   if (activeAdminSection === "content") return renderContentAdmin();
   if (activeAdminSection === "homepage") return renderHomepageAdmin();
   if (activeAdminSection === "campaign-terrain") return renderCampaignTerrain();
@@ -7704,6 +7707,7 @@ async function markDeathLetterGenerated(caseId, relativeId) {
   if (!deathCase || !relative) return;
   const downloaded = await downloadDeathLetter(caseId, relativeId);
   if (!downloaded) return;
+  if (sqlContactScreen.active) { const contact = contactById(relative.contactId); await sqlScreenLetterMark("deathCases", deathCase, relativeId, "sent", deathCondolenceNote(deathCase, relative), contactDisplayName(contact || {})); return; }
   const previousState = cloneAdminState();
   const now = new Date().toISOString();
   relative.sentAt = relative.sentAt || now;
@@ -7721,6 +7725,7 @@ async function markDeathResponse(caseId, relativeId) {
   const deathCase = adminState.deathCases.find((item) => item.id === caseId);
   const relative = deathCase?.relatives?.find((item) => item.id === relativeId);
   if (!deathCase || !relative) return;
+  if (sqlContactScreen.active) { const contact = contactById(relative.contactId); await sqlScreenLetterMark("deathCases", deathCase, relativeId, "response", `Reponse recue au courrier deces pour ${deathCaseName(deathCase)} le ${formatDate(new Date().toISOString().slice(0, 10))}`, contactDisplayName(contact || {})); return; }
   const previousState = cloneAdminState();
   const contact = contactById(relative.contactId);
   const answered = relative.responseStatus !== "answered";
@@ -7779,6 +7784,7 @@ async function markSpecialLetterGenerated(id) {
   if (!letter) return;
   const downloaded = await downloadSpecialLetter(id);
   if (!downloaded) return;
+  if (sqlContactScreen.active) { const contact = contactById(letter.contactId); await sqlScreenLetterMark("specialLetters", letter, "", "sent", `Courrier special "${letter.title || "sans objet"}" genere le ${formatDate(new Date().toISOString().slice(0, 10))}`, contactDisplayName(contact || {})); return; }
   const previousState = cloneAdminState();
   const now = new Date().toISOString();
   letter.sentAt = letter.sentAt || now;
@@ -7794,6 +7800,7 @@ async function markSpecialLetterGenerated(id) {
 async function markSpecialLetterResponse(id) {
   const letter = (adminState.specialLetters || []).find((item) => item.id === id);
   if (!letter) return;
+  if (sqlContactScreen.active) { const contact = contactById(letter.contactId); await sqlScreenLetterMark("specialLetters", letter, "", "response", `Reponse recue au courrier special "${letter.title || "sans objet"}" le ${formatDate(new Date().toISOString().slice(0, 10))}`, contactDisplayName(contact || {})); return; }
   const previousState = cloneAdminState();
   const contact = contactById(letter.contactId);
   const answered = letter.responseStatus !== "answered";
@@ -9071,7 +9078,6 @@ document.addEventListener("change",event=>{
 });
 document.addEventListener("click", async (event) => {
   if(sqlContactScreen.active&&event.target.closest("[data-sql-death-retry]")){sqlContactScreen.refsError="";renderAdmin();return;}
-  if(sqlContactScreen.active&&event.target.closest("[data-death-letter], [data-death-response]")){showToast("Le suivi des courriers et leurs notes SQL ne sont pas encore raccordés.");return;}
   if(sqlContactScreen.active&&event.target.closest("[data-sql-contact-retry]")){sqlContactScreen.key="";renderAdmin();return;}
   if(sqlContactScreen.active&&event.target.closest("[data-contact-keyword-create]")){showToast("Créez le mot-clé depuis la fiche contact en recette SQL.");return;}
   beginAdminMutationSnapshot();

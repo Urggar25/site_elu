@@ -146,7 +146,7 @@ function sqlScreenKeywordChoices() {
   return [...choices.values()].sort((a,b)=>a.label.localeCompare(b.label,"fr",{sensitivity:"base"}));
 }
 function sqlScreenSectionAllowed(section) {
-  return ["contacts","contact-io","death","documents","mail-templates","mobile-menu","parliament","activity","users","calendar","campaign-events","permanence","team","saved-contact-searches","mail-campaigns","institutions","institution-migration","adjoint"].includes(section);
+  return ["contacts","contact-io","death","documents","mail-templates","mobile-menu","parliament","activity","users","calendar","campaign-events","permanence","team","saved-contact-searches","mail-campaigns","institutions","institution-migration","adjoint","special-letters"].includes(section);
 }
 
 async function sqlScreenExport(format) {
@@ -213,6 +213,7 @@ function sqlScreenRefIds(section=activeAdminSection) {
     }
     for(const item of adminState.campaignEvents||[])for(const row of item.participants||[])add(row.contactId);
   }
+  if(section==="special-letters")for(const item of adminState.specialLetters||[])add(item.contactId);
   if(section==="permanence"||section==="team"){
     for(const item of adminState.permanenceRequests||[])add(item.contactId);
     for(const item of adminState.teamTasks||[])add(item.linkedContactId);
@@ -238,7 +239,7 @@ function sqlScreenEnsureDeathRefs() {
   .finally(()=>{
     if(!sqlContactScreen.active||generation!==sqlContactScreen.request)return;
     sqlContactScreen.refsPending=false;
-    if(["death","calendar","campaign-events","permanence","team","saved-contact-searches"].includes(activeAdminSection))renderAdmin();
+    if(["death","special-letters","calendar","campaign-events","permanence","team","saved-contact-searches"].includes(activeAdminSection))renderAdmin();
   });
   return false;
 }
@@ -297,13 +298,16 @@ async function sqlScreenSaveDeath(updates,operation,previousState) {
   }finally{sqlContactScreen.busy=false;adminStateSaveCount=Math.max(0,adminStateSaveCount-1);}
 }
 
-const sqlScreenIndependentKeys=new Set(["documents","documentFolders","mailTemplates","mobileAdminMenu","parliamentWork","calendarEvents","calendarEventCategories","campaignEvents","permanenceRequests","teamTasks","localFolders","teamFolders","permanenceKeywords","savedContactSearches"]);
+const sqlScreenIndependentKeys=new Set(["documents","documentFolders","mailTemplates","mobileAdminMenu","parliamentWork","calendarEvents","calendarEventCategories","campaignEvents","permanenceRequests","teamTasks","localFolders","teamFolders","permanenceKeywords","savedContactSearches","specialLetters","deathEmailTemplates","deathRelationOptions","deathCases"]);
 async function sqlScreenSaveMetadata(payload,version=adminStateVersion) {
   if(!payload||!payload.changes||payload.state||payload.entityUpdates)throw new Error("Cette sauvegarde n'est pas encore raccordée au SQL.");
   const entries=Object.entries(payload.changes);
   if(entries.some(([key])=>!sqlScreenIndependentKeys.has(key)))throw new Error("Collection non raccordée au SQL.");
   if(!entries.length)return {ok:true,verified:true,version};
-  const data=await sqlScreenRequest({action:"metadata-changes",changes:payload.changes,version,
+  const changes={...payload.changes};
+  // Word templates are stored whole in the SQL metadata; the dirty flag is a browser-side detail.
+  if(Array.isArray(changes.deathEmailTemplates))changes.deathEmailTemplates=changes.deathEmailTemplates.map(({fileDataDirty,...item})=>item);
+  const data=await sqlScreenRequest({action:"metadata-changes",changes,version,
     operation:payload.operation,target:payload.target,detail:payload.detail});
   if(data.verified!==true||!data.version)throw new Error("Sauvegarde SQL non confirmée.");
   adminStateVersion=String(data.version);
@@ -539,4 +543,18 @@ async function sqlInstitutionApply(kind,originals,changed,created,institutions,d
   const data=await sqlScreenBulk({action:"inst-apply",kind,updates,creates,institutions,detail:String(detail||"").slice(0,300)});
   await sqlScreenAfterBulk();
   return data;
+}
+/**
+ * Letter generated / response received: the letter and the recipient's note are written together
+ * on the server, from the version of the letter the screen displayed.
+ */
+async function sqlScreenLetterMark(collection,item,relativeId,event,note,label) {
+  try{
+    const data=await sqlScreenBulk({action:"letter-mark",collection,id:item.id,...(relativeId?{relativeId}:{}),event,base:String(item.updatedAt||""),note:String(note||"").slice(0,1000)});
+    await sqlScreenAfterBulk();
+    showToast(data.noted?"Courrier enregistré, note ajoutée à la fiche de "+(label||"destinataire")+".":"Courrier enregistré.");
+    return true;
+  }catch(error){
+    await loadAdminStateFromApi();showToast(error.message||"Enregistrement impossible.");return false;
+  }
 }
