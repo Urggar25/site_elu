@@ -1,0 +1,26 @@
+name: Contacts SQL - checks
+on:
+  pull_request:
+    paths:
+      - 'api/**'
+      - 'app.js'
+      - 'contact-sql-screen.js'
+      - 'migration/**'
+      - '.github/workflows/contact-sql-screen.yml'
+permissions:
+  contents: read
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: PHP syntax
+        run: find api migration -name '*.php' -print0 | xargs -0 -n1 php -l
+      - name: JavaScript syntax
+        run: |
+          node --check app.js
+          node --check contact-sql-screen.js
+      - name: Contact SQL contract tests
+        run: |
+          php migration/test_contact_screen_plan.php
+          node migration/test_contact_screen_adapter.cjs
