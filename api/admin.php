@@ -40,6 +40,23 @@ try {
     admin_error_response($error);
 }
 
+require_once __DIR__ . '/contact_sql_activation.php';
+
+// Production migration procedure (administrators only). Routed before any storage choice.
+if (($_GET['action'] ?? '') === 'sql-migration') {
+    require __DIR__ . '/contact_sql_migration.php';
+    contact_migration_http();
+    exit;
+}
+
+/** Historical JSON writes stop at the migration write lock. Fails closed if the phase is unreadable. */
+function admin_legacy_write_guard(): void
+{
+    if (!contact_sql_legacy_writes_open()) {
+        json_response(['ok' => false, 'error' => 'Écritures suspendues : migration SQL des contacts en cours.'], 423);
+    }
+}
+
 if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true && in_array($_GET['action'] ?? '', ['sql-metadata-rehearsal','sql-death-entity-rehearsal'],true)) {
     json_response(['ok'=>false,'error'=>'Anciennes routes de recette désactivées.'],409);
 }
@@ -115,6 +132,7 @@ function strip_file_placeholders(array $state): array
 
 function write_admin_state(array $state): void
 {
+    admin_legacy_write_guard();
     ensure_admin_state_table();
     $json = json_encode($state, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | (defined('JSON_INVALID_UTF8_SUBSTITUTE') ? JSON_INVALID_UTF8_SUBSTITUTE : 0));
     if ($json === false) {
@@ -220,6 +238,7 @@ function merge_preserved_death_template_files_from_database(array $templates): a
 
 function write_admin_state_partial(array $state, array $user, string $operation, string $target, string $detail): void
 {
+    admin_legacy_write_guard();
     ensure_admin_state_table();
     $activity = [
         'id' => bin2hex(random_bytes(12)),
@@ -255,6 +274,7 @@ function write_admin_state_partial(array $state, array $user, string $operation,
 
 function write_admin_changes(array $changes, array $user, string $operation, string $target, string $detail): void
 {
+    admin_legacy_write_guard();
     ensure_admin_state_table();
     $allowed = array_fill_keys(admin_change_paths(), true);
     $cleanChanges = [];
@@ -670,6 +690,7 @@ function admin_entity_read(PDO $database, string $path, bool $sqlDeath=false): ?
 
 function write_admin_entity_updates(array $updates, array $user, string $operation, string $target, string $detail, bool $sqlDeath = false, ?string $expectedMetadataVersion = null): void
 {
+    if (!$sqlDeath) admin_legacy_write_guard();
     $allowedCollections = ['localContacts', 'specialLetters', 'deathCases', 'permanenceRequests'];
     if (!$updates || count($updates) > 6) {
         json_response(['ok' => false, 'error' => 'Mise a jour ciblee invalide.'], 400);
@@ -798,6 +819,7 @@ function write_admin_entity_updates(array $updates, array $user, string $operati
  */
 function repair_admin_contact_groups(array $groups,array $user): array
 {
+    admin_legacy_write_guard();
     if(!can_administer($user))json_response(['ok'=>false,'error'=>'Action réservée aux administrateurs.'],403);
     if(!$groups||count($groups)>15)json_response(['ok'=>false,'error'=>'Un lot de groupes doit contenir de 1 à 15 valeurs.'],400);
     $denied=array_fill_keys(['id','keywords','tags','email','mobile','phone','telephone','birthDate','createdAt','updatedAt','gender','deathDateApprox','institutionId','contactId','externalId'],true);
@@ -857,6 +879,7 @@ function repair_admin_contact_groups(array $groups,array $user): array
 
 function repair_admin_contact_fields(array $changes, array $user): array
 {
+    admin_legacy_write_guard();
     if (!can_administer($user)) json_response(['ok' => false, 'error' => 'Action réservée aux administrateurs.'], 403);
     if (!$changes || count($changes) > 100) {
         json_response(['ok' => false, 'error' => 'Un lot doit contenir entre 1 et 100 corrections.'], 400);
@@ -922,6 +945,7 @@ function repair_admin_contact_fields(array $changes, array $user): array
 
 function delete_admin_contacts_by_ids(array $submittedIds, array $user): array
 {
+    admin_legacy_write_guard();
     if (!can_administer($user)) {
         json_response(['ok' => false, 'error' => 'Suppression réservée aux administrateurs.'], 403);
     }
@@ -1127,13 +1151,17 @@ if (($_GET['action'] ?? '') === 'sql-death-entity-rehearsal') {
     }
 }
 
-// The existing screen has one opt-in storage authority in an isolated database.
-// Old clients cannot submit full-state or entity updates while this flag is set.
-if (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true) {
+// One storage authority: the rehearsal flag on an isolated copy, or the production phase.
+// Old clients cannot submit full-state or entity updates once SQL serves the contacts.
+$sqlServing = contact_sql_production_serving();
+if ((defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true) || $sqlServing) {
     require_once __DIR__.'/contact_sql_screen.php';
     header('Cache-Control: private, no-store');
-    if (!contact_screen_enabled()) json_response(['ok'=>false,'error'=>'Configuration SQL de recette invalide.'],503);
+    if (!contact_screen_enabled()) json_response(['ok'=>false,'error'=>'Configuration SQL invalide.'],503);
     $actor=require_moderator();
+    if ($sqlServing && contact_sql_production_phase()==='verifying' && !can_administer($actor)) {
+        json_response(['ok'=>false,'error'=>'Migration SQL des contacts en cours de vérification. Réessayez plus tard.'],503);
+    }
     $method=$_SERVER['REQUEST_METHOD'] ?? '';
     $route=$_GET['action'] ?? '';
     if (empty($_SESSION['contact_screen_csrf'])) $_SESSION['contact_screen_csrf']=bin2hex(random_bytes(32));
@@ -1309,6 +1337,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         'ok' => true,
         'state' => $state,
         'version' => state_version('admin_state'),
+        'contactStorage' => contact_sql_production_phase(),
         'permissions' => [
             'moderate' => can_moderate($user),
             'publish' => can_collaborate($user),
@@ -1320,6 +1349,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     json_response(['ok' => false, 'error' => 'Methode non autorisee.'], 405);
 }
+admin_legacy_write_guard();
 
 if (($_GET['action'] ?? '') === 'import-contacts') {
     if (empty($_FILES['file']['tmp_name']) || !is_uploaded_file($_FILES['file']['tmp_name'])) {

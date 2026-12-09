@@ -6,6 +6,7 @@ on:
       - 'api/**'
       - 'app.js'
       - 'contact-sql-screen.js'
+      - 'contact-sql-migration.js'
       - 'bulk-contact-update.js'
       - 'contact-encoding-repair.js'
       - 'institutions.js'
@@ -17,6 +18,7 @@ on:
       - 'api/**'
       - 'app.js'
       - 'contact-sql-screen.js'
+      - 'contact-sql-migration.js'
       - 'bulk-contact-update.js'
       - 'contact-encoding-repair.js'
       - 'institutions.js'
@@ -40,10 +42,12 @@ jobs:
           node --check contact-encoding-repair.js
           node --check institutions.js
           node --check adjoint-import.js
+          node --check contact-sql-migration.js
       - name: Contact SQL contract tests
         run: |
           php migration/test_contact_screen_plan.php
           node migration/test_contact_screen_adapter.cjs
+          node migration/test_contact_migration_projection.cjs
   mariadb:
     # Fictitious data only, in a throwaway service container.
     runs-on: ubuntu-latest
@@ -73,4 +77,6 @@ jobs:
           CONTACT_BULK_TEST_DB_PORT: '3306'
           CONTACT_BULK_TEST_DB_USER: root
           CONTACT_BULK_TEST_DB_PASSWORD: ci-only
-        run: php migration/test_contact_bulk.php
+        run: |
+          php migration/test_contact_bulk.php
+          php migration/test_contact_migration.php

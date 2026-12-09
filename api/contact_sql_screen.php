@@ -4,14 +4,13 @@ declare(strict_types=1);
 require_once __DIR__.'/contact_sql_lifecycle.php';
 require_once __DIR__.'/contact_sql_search.php';
 
-/** Temporary, isolated integration gate. Never turn on the live database. */
+/** Rehearsal flags on an isolated copy, or the production phase set by the migration procedure. */
 function contact_screen_enabled(): bool {
-    return defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true
-        && defined('DB_NAME') && preg_match('/^[a-zA-Z0-9_]+_migration$/D',DB_NAME)===1
-        && sql_admin_compact_enabled();
+    return (defined('SITE_SQL_CONTACT_SCREEN') && SITE_SQL_CONTACT_SCREEN === true && contact_sql_rehearsal() && sql_admin_compact_enabled())
+        || contact_sql_production_serving();
 }
 function contact_screen_ready(PDO $db): void {
-    if (!contact_screen_enabled() || !preg_match('/^[a-zA-Z0-9_]+_migration$/D',(string)$db->query('SELECT DATABASE()')->fetchColumn())
+    if (!contact_screen_enabled() || !contact_sql_storage_allowed($db)
         || !$db->query('SELECT id FROM migration_contact_index_ready_v1 WHERE id=1')->fetchColumn()
         || !$db->query('SELECT id FROM migration_admin_metadata_v1 WHERE id=1')->fetchColumn()) {
         throw new ContactSqlProtected('Stockage SQL de recette non initialisé.');

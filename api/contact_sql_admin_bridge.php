@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/contact_sql_lifecycle.php';
+require_once __DIR__ . '/contact_sql_activation.php';
 
 /** Only the existing death-case entity-update contract is supported here. */
 function contact_sql_death_batch(array $updates): array
@@ -25,9 +26,8 @@ function contact_sql_death_batch(array $updates): array
 function contact_sql_admin_lock(PDO $db): void
 {
     if (!$db->inTransaction()) throw new LogicException('Transaction requise.');
-    $name=$db->query('SELECT DATABASE()')->fetchColumn();
-    if (!is_string($name) || !preg_match('/^[a-zA-Z0-9_]+_migration$/D',$name)) {
-        throw new LogicException('Écriture hors copie de test refusée.');
+    if (!contact_sql_storage_allowed($db)) {
+        throw new LogicException('Stockage SQL non activé.');
     }
     if (!$db->query('SELECT id FROM migration_contact_index_lock_v1 WHERE id=1 FOR UPDATE')->fetchColumn()
         || !$db->query('SELECT id FROM migration_contact_index_ready_v1 WHERE id=1')->fetchColumn()) {

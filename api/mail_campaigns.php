@@ -4,7 +4,8 @@ require __DIR__ . '/config.php';
 
 /** Contacts stored in SQL: recipients come from the compiled saved list, never from the historical JSON. */
 function mailer_sql_storage(): bool {
-    if (!defined('SITE_SQL_CONTACT_SCREEN') || SITE_SQL_CONTACT_SCREEN !== true) return false;
+    require_once __DIR__ . '/contact_sql_activation.php';
+    if ((!defined('SITE_SQL_CONTACT_SCREEN') || SITE_SQL_CONTACT_SCREEN !== true) && !contact_sql_production_serving()) return false;
     require_once __DIR__ . '/contact_sql_mail.php';
     if (!contact_screen_enabled()) json_response(['ok'=>false,'error'=>'Configuration SQL de recette invalide.'],503);
     return true;

@@ -1,12 +1,13 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__.'/contact_sql_activation.php';
+
 /** Preparation on an isolated copy only. Neither this code nor the marker enables SQL storage. */
 function contact_snapshot_guard(PDO $db): void
 {
-    $name=$db->query('SELECT DATABASE()')->fetchColumn();
-    if (!is_string($name) || !preg_match('/^[a-zA-Z0-9_]+_migration$/D',$name)) {
-        throw new LogicException('Rattrapage réservé à une base de répétition.');
+    if (!contact_sql_preparation_allowed($db)) {
+        throw new LogicException('Rattrapage réservé à une base de répétition ou verrouillée.');
     }
 }
 

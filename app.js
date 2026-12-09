@@ -2,7 +2,7 @@ const STORAGE_KEY = "emeric-salmon-site-v3";
 const SESSION_KEY = "emeric-salmon-current-user";
 const ADMIN_STORAGE_KEY = "emeric-salmon-admin-v2";
 const LEGACY_STORAGE_KEYS = ["emeric-sallmon-site-v3", "emeric-salmon-site-v2", "emeric-salmon-admin-v1"];
-const ASSET_VERSION = "20261209-sql-screens-v1";
+const ASSET_VERSION = "20261209-sql-migration-v1";
 const API_BASE = "api";
 const EVENT_PHOTO_FOLDER_ID = "photos-evenements";
 const IS_LOCAL_MODE = ["localhost", "127.0.0.1", ""].includes(window.location.hostname) || window.location.protocol === "file:";
@@ -68,7 +68,8 @@ const adminMenu = {
         ["map-settings", "Carte GeoJSON", "map"],
         ["addons", "Plugins", "settings"],
         ["users", "Utilisateurs", "users"],
-        ["activity", "Historique", "chart"]
+        ["activity", "Historique", "chart"],
+        ["sql-migration", "Migration SQL", "settings"]
       ]
     }
   ]
@@ -142,6 +143,7 @@ let documentPdfObjectUrl = "";
 let adminFilters = {};
 let adminSyncStatus = "pending";
 let adminSyncMessage = "Connexion a la base en attente.";
+let adminContactStorage = "legacy";
 let adminApiLoadRequested = false;
 let adminApiLoaded = false;
 let adminUsers = [];
@@ -1583,10 +1585,11 @@ async function loadAdminStateFromApi(showLoading = false) {
         adminState=normalizeAdminState(data.state);
         sqlScreenUseState(data);
         resetContactLookupCaches();
-        adminSyncStatus="synced";adminSyncMessage="Contacts SQL — recette isolée.";
+        adminSyncStatus="synced";adminSyncMessage="Contacts SQL.";adminContactStorage="sql";
         renderAdmin();return;
       }
       if(sqlContactScreen.active)sqlScreenReset();
+      adminContactStorage=String(data.contactStorage||"legacy");
       const hasRemoteData = ["localContacts", "teamTasks", "permanenceRequests", "templates", "deathCases", "specialLetters", "addons", "activityLog", "documents", "documentFolders"].some((key) => Array.isArray(data.state[key]) && data.state[key].length);
       if (!hasRemoteData) {
         adminSyncStatus = "synced";
@@ -2548,7 +2551,7 @@ function renderAdmin() {
     <header class="admin-topbar">
       <button class="admin-notifications-tab ${activeAdminSection === "activity" ? "is-active" : ""}" type="button" data-admin-section="activity"><strong>Notifications</strong>${unread ? `<span>${unread}</span>` : ""}</button>
     </header>
-    <div id="admin-view">${renderAdminView()}</div>
+    <div id="admin-view">${adminContactStorage==="locked"&&activeAdminSection!=="sql-migration"?`<p class="feedback is-error" role="status">Migration SQL des contacts en cours : les modifications sont suspendues jusqu’à la fin de l’opération.</p>`:""}${renderAdminView()}</div>
   </section>`;
   mountDocumentPdfPreview();
   mountSpreadsheetEditor();
@@ -2565,6 +2568,7 @@ function renderAdmin() {
 }
 
 function renderAdminView() {
+  if (activeAdminSection === "sql-migration") return window.SqlMigration?.render() || '<section class="admin-panel">Module de migration indisponible. Actualisez la page.</section>';
   if (!adminApiLoaded) return renderAdminDatabaseRequired();
   if(sqlContactScreen.active&&!sqlScreenSectionAllowed(activeAdminSection))return `<section class="admin-panel"><h2>Parcours SQL non raccordé</h2><p>Cette rubrique ne peut pas écrire dans le JSON pendant la recette.</p><button class="secondary-action" data-admin-section="contacts">Retour aux contacts</button></section>`;
   if(sqlContactScreen.active&&["calendar","campaign-events","permanence","team","saved-contact-searches","dashboard","trombinoscope"].includes(activeAdminSection)&&!sqlScreenEnsureDeathRefs())return `<section class="admin-panel"><h2>Références contacts SQL</h2><p>${text(sqlContactScreen.refsError||"Chargement des références…")}</p>${sqlContactScreen.refsError?`<button type="button" class="secondary-action" data-sql-death-retry>Réessayer</button>`:""}</section>`;

@@ -310,26 +310,36 @@ doivent être mesurés sur une base représentative ; ils peuvent dépasser
 la limite SQL de l'hébergeur. La transaction annule les changements en cas
 d'échec. Ne pas utiliser un ordinal historique comme lien métier.
 
-### Barrière de bascule
+### Bascule de production : menu « Migration SQL »
 
-Tant que les écrans et toutes les API n'ont pas été raccordés au même
-stockage, ne définir aucun drapeau d'activation sur la base de production
-et ne pas déployer cette PR comme version migrée. En particulier, les
-écritures historiques de `api/admin.php` et les destinataires des campagnes
-doivent être traités, et les anciens clients ne doivent plus pouvoir
-écrire dans le JSON après activation.
+Les garde-fous `_migration` restent pour les copies de répétition. La base du
+site suit uniquement la phase enregistrée dans `migration_activation_v1`
+(`api/contact_sql_activation.php`) : `legacy` (JSON historique), `locked`
+(écritures historiques refusées, préparation), `verifying` (SQL actif, réservé
+aux administrateurs), `active` (SQL pour tous). Aucun drapeau de configuration
+n'est nécessaire et aucun autre chemin ne change la phase.
 
-Pour la future fenêtre Hostinger : arrêter toutes les écritures, attendre
-la fin des requêtes en cours, rattraper la photographie jusqu'à l'état
-figé, vérifier le contenu et les références, préparer l'index et les
-métadonnées, puis basculer une seule autorité de stockage. La réouverture
-des écritures exige aussi une stratégie de retour SQL vers JSON qui
-préserve les créations, suppressions, ordre et métadonnées post-bascule.
-Le JSON original doit rester intact : une simple réactivation de
-l'ancien code après des écritures SQL ne suffit pas. Le mécanisme de
-report inverse et le verrou commun à toutes les API ne sont pas encore
-implémentés. **Aucune commande de bascule de production n'est autorisée
-par cette étape.**
+Administration > Options > Migration SQL, compte administrateur, sur un
+créneau calme, page laissée ouverte pendant les étapes longues :
+
+1. Préconditions : MariaDB, intl, miroir existant, JSON lisible, taille des paquets.
+2. Préparation : tables SQL et copie de travail **depuis le miroir** (par lots de
+   10 000, reprise possible). La copie initiale depuis le JSON n'est pas refaite.
+3. Verrou : toutes les écritures de `api/admin.php` vers le JSON sont refusées (423).
+4. Rattrapage : la copie de travail est alignée sur le JSON actuel et vérifiée fiche par fiche.
+5. Index : projection mots-clés/identifiants calculée dans le navigateur avec les
+   fonctions de `app.js`, chaque lot contrôlé par SHA-256 côté serveur, puis index d'identité.
+6. Métadonnées : état administratif sans contacts, issu du même JSON.
+7. Intégrité : comptages, couverture des index, JSON inchangé depuis le rattrapage.
+   Doublons, identifiants absents et liens orphelins sont chiffrés et acceptés
+   explicitement ; rien n'est supprimé ni fusionné.
+8. Activation : refusée si le JSON a changé depuis le rattrapage.
+9. Contrôles fonctionnels sur les routes SQL réelles (pages, fiches, recherche, listes).
+10. Réouverture : phase `active`.
+
+« Revenir au JSON historique » est proposé jusqu'à l'étape 10 ; les écritures SQL
+faites pendant la vérification sont alors abandonnées. Après l'étape 10, le JSON
+historique est conservé mais n'est plus mis à jour. Test : `php migration/test_contact_migration.php`.
 
 ## Opérations de masse en mode SQL
 

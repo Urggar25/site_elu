@@ -1,11 +1,13 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__.'/contact_sql_activation.php';
+
 /** Opt-in scaffold for staging only. No fallback to a different source if enabled. */
 function sql_admin_compact_enabled(): bool
 {
-    return defined('SITE_SQL_ADMIN_COMPACT') && SITE_SQL_ADMIN_COMPACT === true
-        && defined('DB_NAME') && preg_match('/^[a-zA-Z0-9_]+_migration$/D', DB_NAME) === 1;
+    return (defined('SITE_SQL_ADMIN_COMPACT') && SITE_SQL_ADMIN_COMPACT === true && contact_sql_rehearsal())
+        || contact_sql_production_serving();
 }
 
 function sql_admin_metadata_table(bool $staging): string
@@ -16,9 +18,8 @@ function sql_admin_metadata_table(bool $staging): string
 /** Initialize metadata from the same exact state as the populated raw contact mirror. */
 function sql_admin_load_compact(PDO $db, bool $reconciled = false): array
 {
-    $dbName=$db->query('SELECT DATABASE()')->fetchColumn();
-    if ($db->inTransaction() || !is_string($dbName) || !preg_match('/^[a-zA-Z0-9_]+_migration$/D',$dbName)) {
-        throw new LogicException('Initialisation réservée à une base de répétition.');
+    if ($db->inTransaction() || !contact_sql_preparation_allowed($db)) {
+        throw new LogicException('Initialisation réservée à une base de répétition ou verrouillée.');
     }
     $db->beginTransaction();
     try {
@@ -78,9 +79,8 @@ function sql_admin_save_compact(PDO $db,array $changes,string $version,array $ac
     if (!sql_admin_compact_enabled() || $db->inTransaction()) {
         throw new LogicException('Écriture de répétition indisponible.');
     }
-    $dbName=$db->query('SELECT DATABASE()')->fetchColumn();
-    if (!is_string($dbName) || !preg_match('/^[a-zA-Z0-9_]+_migration$/D',$dbName)) {
-        throw new LogicException('Écriture hors copie de test refusée.');
+    if (!contact_sql_storage_allowed($db)) {
+        throw new LogicException('Stockage SQL non activé.');
     }
     // Reference-bearing collections use their own contracts until their validation is ported.
     $paths=['mobileAdminMenu'];
@@ -164,8 +164,7 @@ function sql_screen_death_case_side_effects(array $old,array $new): void
 
 function sql_screen_save_independent(PDO $db,array $changes,string $version,array $actor): string
 {
-    if (!sql_admin_compact_enabled() || $db->inTransaction()
-        || !preg_match('/^[a-zA-Z0-9_]+_migration$/D',(string)$db->query('SELECT DATABASE()')->fetchColumn())) {
+    if (!sql_admin_compact_enabled() || $db->inTransaction() || !contact_sql_storage_allowed($db)) {
         throw new LogicException('Écriture compacte indisponible.');
     }
     if (!$changes || array_diff(array_keys($changes),sql_screen_independent_keys())
