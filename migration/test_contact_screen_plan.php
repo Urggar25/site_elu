@@ -22,3 +22,18 @@ foreach (['deletedField','id','name"'] as $field) {
 }
 screen_assert(contact_screen_activity($meta,'calendar')===['FAKE_A','FAKE_B'],'Activity');
 echo "Contact SQL plan tests OK\n";
+
+$listMeta=$meta+['savedContactSearches'=>[
+ ['id'=>'manual','listType'=>'manual','includeIds'=>['FAKE_A']],
+ ['id'=>'dynamic','filters'=>['q'=>'alpha','includeDeceased'=>'1']],
+ ['id'=>'hybrid','listType'=>'hybrid','baseId'=>'dynamic','includeIds'=>['FAKE_B'],'excludeIds'=>['FAKE_C']],
+ ['id'=>'merge','sourceIds'=>['manual','hybrid'],'mergeMode'=>'EXCEPT'],
+ ['id'=>'cycle','sourceIds'=>['cycle']]
+]];
+$p=contact_screen_plan(['savedListId'=>'merge','includeDeceased'=>true],$listMeta);
+screen_assert(substr_count($p['from'],'?')===count($p['args']),'Saved list arguments');
+screen_assert(str_contains($p['from'],'AND NOT'),'Saved list exclusion');
+$rejected=false;
+try {contact_screen_plan(['savedListId'=>'cycle'],$listMeta);} catch (InvalidArgumentException $e) {$rejected=true;}
+screen_assert($rejected,'Saved list cycle');
+echo "Saved list SQL plan tests OK\n";

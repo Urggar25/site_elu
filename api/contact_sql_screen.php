@@ -156,6 +156,10 @@ function contact_screen_plan(array $filters,array $metadata): array {
         $where[]="c.ordinal IN (SELECT j.ord FROM JSON_TABLE(?, '$[*]' COLUMNS (ord BIGINT UNSIGNED PATH '$')) j)";
         $args[]=json_encode($selected,JSON_THROW_ON_ERROR);
     }
+    if (isset($filters['savedListId'])) {
+        if (!is_string($filters['savedListId'])) throw new InvalidArgumentException('Liste invalide.');
+        $where[]=contact_screen_saved_predicate($filters['savedListId'],$metadata,$args);
+    }
     if (($filters['linkOnly'] ?? false)===true) {
         $where[]='EXISTS (SELECT 1 FROM migration_contact_alias_v1 a WHERE a.ordinal=c.ordinal AND NOT EXISTS (SELECT 1 FROM migration_contact_alias_v1 o WHERE o.alias_id=a.alias_id AND o.ordinal<>c.ordinal))';
     }
@@ -404,4 +408,64 @@ function contact_screen_lookup(PDO $db,array $ids): array {
         [json_encode($ids,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE)])->fetchAll(PDO::FETCH_ASSOC);
     return array_map(static fn($r)=>['linkId'=>$r['link_id'],'ordinal'=>(string)$r['ordinal'],'revision'=>(string)$r['revision'],
         'historicalId'=>$r['contact_id'],'contact'=>json_decode($r['payload'],false,512,JSON_THROW_ON_ERROR)],$rows);
+}
+
+
+/** Compile a saved list into SQL membership, without materializing contact payloads. */
+function contact_screen_saved_predicate(string $id,array $metadata,array &$args,array $visiting=[],?int &$budget=null): string {
+    if ($budget===null) $budget=0;
+    if (++$budget>100||count($visiting)>16||isset($visiting[$id])) throw new InvalidArgumentException('Dépendance de liste trop complexe ou circulaire.');
+    $item=null;
+    foreach ($metadata['savedContactSearches']??[] as $candidate) if (($candidate['id']??null)===$id) {$item=$candidate;break;}
+    if (!$item) throw new InvalidArgumentException('Liste source introuvable.');
+    $visiting[$id]=true;
+    $members=static function($ids) use (&$args): string {
+        if (!is_array($ids)||count($ids)>1000000) throw new InvalidArgumentException('Membres invalides.');
+        foreach ($ids as $v) if (!is_string($v)||strlen($v)>768) throw new InvalidArgumentException('Référence invalide.');
+        $args[]=json_encode(array_values($ids),JSON_THROW_ON_ERROR);
+        return "EXISTS (SELECT 1 FROM migration_contact_alias_v1 a JOIN JSON_TABLE(?, '$[*]' COLUMNS (ref VARCHAR(768) PATH '$')) j ON a.alias_id=BINARY j.ref WHERE a.ordinal=c.ordinal AND NOT EXISTS (SELECT 1 FROM migration_contact_alias_v1 o WHERE o.alias_id=a.alias_id AND o.ordinal<>c.ordinal))";
+    };
+    $type=$item['listType']??'dynamic';
+    if ($type==='manual') return $members($item['includeIds']??[]);
+    if ($type==='hybrid') {
+        $base=contact_screen_saved_predicate((string)($item['baseId']??''),$metadata,$args,$visiting,$budget);
+        $include=$members($item['includeIds']??[]);
+        $exclude=$members($item['excludeIds']??[]);
+        return "(($base OR $include) AND NOT $exclude)";
+    }
+    if (!empty($item['isSnapshot'])) return $members($item['snapshotIds']??[]);
+    if (!empty($item['sourceIds'])) {
+        $parts=[];
+        foreach ($item['sourceIds'] as $source) $parts[]=contact_screen_saved_predicate((string)$source,$metadata,$args,$visiting,$budget);
+        if (($item['mergeMode']??'OR')==='EXCEPT') {
+            $first=array_shift($parts);
+            return $parts?"($first AND NOT (".implode(' OR ',$parts).'))':$first;
+        }
+        return '('.implode(($item['mergeMode']??'OR')==='AND'?' AND ':' OR ',$parts).')';
+    }
+    // The browser supplies normalized criteria when saving; historical filters are normalized here.
+    $raw=$item['filters']??[];
+    $norm=static function($v): string {
+        $v=(string)$v;
+        if (!class_exists('Normalizer') && preg_match('/[^\\x00-\\x7f]/',$v)) throw new InvalidArgumentException('Extension intl requise pour les critères accentués.');
+        if (class_exists('Normalizer')) $v=preg_replace('/[\\x{0300}-\\x{036f}]/u','',Normalizer::normalize($v,Normalizer::FORM_D));
+        return trim(preg_replace('/[^a-z0-9]+/',' ',strtolower($v)));
+    };
+    $filters=['q'=>$norm($raw['q']??''),'includeDeceased'=>($raw['includeDeceased']??'')==='1',
+        'keywordIds'=>$raw['keywordIds']??[],'keywordExcludeIds'=>$raw['keywordExcludeIds']??[],
+        'keywordMode'=>$raw['keywordMode']??'OR','fieldJoinMode'=>$raw['fieldJoinMode']??'AND','activityKind'=>$raw['activityKind']??'','rules'=>[]];
+    $fields=contact_screen_fields($metadata);
+    $add=static function($field,$op,$value) use (&$filters,$fields,$norm): void {
+        if (!isset($fields[$field])) return;
+        $value=(string)$value;
+        $special=in_array($op,['before','after'],true)||($op==='contains'&&($fields[$field]==='boolean'||($field==='birthDate'&&preg_match('/^\\d+(?:\\s*-\\s*\\d+)?$/D',$value))));
+        $filters['rules'][]=['field'=>$field,'op'=>$op,'value'=>$special?$value:$norm($value)];
+    };
+    foreach ($raw as $key=>$v) if (str_starts_with($key,'field_')) {$field=substr($key,6);$add($field,$raw['op_'.$field]??'contains',$v);}
+    foreach ($raw['extraRules']??[] as $r) $add($r['field']??'',$r['op']??'contains',$r['value']??'');
+    $plan=contact_screen_plan($filters,$metadata);
+    array_push($args,...$plan['args']);
+    $prefix=' FROM migration_contacts_work_v1 c JOIN migration_contact_search_v1 s ON c.ordinal=s.ordinal WHERE ';
+    if (!str_starts_with($plan['from'],$prefix)) throw new LogicException('Plan inattendu.');
+    return '('.substr($plan['from'],strlen($prefix)).')';
 }
