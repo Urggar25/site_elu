@@ -1,8 +1,8 @@
 /* Adapter for the existing Contacts view. Never stores partial SQL rows in adminState.localContacts. */
-const sqlContactScreen = {refs:new Map(),refsPending:false,refsError:"",exactOrdinal:"",active:false, csrf:"", page:null, key:"", pending:false, error:"", request:0, keywords:[], baseline:null, busy:false};
+const sqlContactScreen = {refs:new Map(),refsPending:false,refsError:"",exactOrdinal:"",active:false, csrf:"", page:null, lastPeople:null, key:"", pending:false, error:"", request:0, keywords:[], baseline:null, busy:false};
 function sqlScreenReset() {
   sqlContactScreen.pageController?.abort();
-  Object.assign(sqlContactScreen,{active:false,csrf:"",page:null,key:"",pending:false,error:"",keywords:[],baseline:null,busy:false});
+  Object.assign(sqlContactScreen,{active:false,csrf:"",page:null,lastPeople:null,key:"",pending:false,error:"",keywords:[],baseline:null,busy:false});
   sqlContactScreen.request++;sqlContactScreen.refs.clear();sqlContactScreen.refsPending=false;sqlContactScreen.refsError="";sqlContactScreen.exactOrdinal="";
 }
 function sqlScreenUseState(data) {
@@ -60,6 +60,7 @@ function sqlScreenPage(filters) {
     sqlScreenRequest({action:"page",filters:payload},controller.signal).then(data=>{
       if(!sqlContactScreen.active||request!==sqlContactScreen.request)return;
       sqlContactScreen.page={...data,rows:(data.rows||[]).map(sqlScreenRow)};
+      sqlContactScreen.lastPeople=data.people;
     }).catch(error=>{
       if(!sqlContactScreen.active||request!==sqlContactScreen.request)return;
       sqlContactScreen.error=error.message;
@@ -69,7 +70,7 @@ function sqlScreenPage(filters) {
       if(activeAdminSection==="contacts"&&adminApiLoaded)renderAdmin();
     });
   }
-  return sqlContactScreen.page||{rows:[],total:0,people:0,page:filters.page};
+  return sqlContactScreen.page||{rows:[],total:0,people:sqlContactScreen.lastPeople??0,page:filters.page};
 }
 function sqlScreenRememberForm() {
   if(!sqlContactScreen.active)return;

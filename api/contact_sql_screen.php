@@ -132,8 +132,9 @@ function contact_screen_activity(array $metadata,string $kind): array {
 }
 function contact_screen_plan(array $filters,array $metadata,bool $light=false): array {
     $fields=contact_screen_fields($metadata);
-    $where=['c.retired=0','s.institution=0'];$args=[];
-    if (($filters['includeDeceased'] ?? false)!==true) $where[]='s.deceased=0';
+    $status=$light?'c':'s';
+    $where=['c.retired=0',"$status.institution=0"];$args=[];
+    if (($filters['includeDeceased'] ?? false)!==true) $where[]="$status.deceased=0";
     foreach (['keywordIds','keywordExcludeIds'] as $key) {
         $ids=contact_sql_keyword_ids($filters[$key] ?? []);
         if (!$ids) continue;
@@ -201,8 +202,8 @@ function contact_screen_plan(array $filters,array $metadata,bool $light=false): 
         $sortExpr=contact_screen_projection_column($sort,'raw',$light) ?? ('JSON_UNQUOTE('.contact_screen_field_sql($sort).')');
         $order=$sortExpr.' COLLATE utf8mb4_unicode_ci '.(($filters['sortOrder'] ?? '')==='desc'?'DESC':'ASC').', c.ordinal';
     }
-    $table=$light?'migration_contact_fast_v1':'migration_contacts_work_v1';
-    return ['from'=>" FROM $table c JOIN migration_contact_search_v1 s ON c.ordinal=s.ordinal WHERE ".implode(' AND ',$where),'args'=>$args,'order'=>$order];
+    $from=$light?' FROM migration_contact_fast_v1 c WHERE ':' FROM migration_contacts_work_v1 c JOIN migration_contact_search_v1 s ON c.ordinal=s.ordinal WHERE ';
+    return ['from'=>$from.implode(' AND ',$where),'args'=>$args,'order'=>$order];
 }
 /** A separate small table is used only for filters that can be compiled without the payload. */
 function contact_screen_light_ready(PDO $db): bool {
@@ -277,8 +278,7 @@ function contact_screen_page(PDO $db,array $filters,array $metadata): array {
     }
     $decoded=hrtime(true);
     // Reuse the exact filtered count when the predicates are identical.
-    $peopleTable=$light?'migration_contact_fast_v1':'migration_contacts_work_v1';
-    $allPeople=" FROM $peopleTable c JOIN migration_contact_search_v1 s ON c.ordinal=s.ordinal WHERE c.retired=0 AND s.institution=0";
+    $allPeople=$light?' FROM migration_contact_fast_v1 c WHERE c.retired=0 AND c.institution=0':' FROM migration_contacts_work_v1 c JOIN migration_contact_search_v1 s ON c.ordinal=s.ordinal WHERE c.retired=0 AND s.institution=0';
     $people=$plan['from']===$allPeople ? $total : (int)$db->query('SELECT COUNT(*)'.$allPeople)->fetchColumn();
     $finished=hrtime(true);
     $ms=static fn($a,$b)=>round(($b-$a)/1000000,2);

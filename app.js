@@ -2,7 +2,7 @@ const STORAGE_KEY = "emeric-salmon-site-v3";
 const SESSION_KEY = "emeric-salmon-current-user";
 const ADMIN_STORAGE_KEY = "emeric-salmon-admin-v2";
 const LEGACY_STORAGE_KEYS = ["emeric-sallmon-site-v3", "emeric-salmon-site-v2", "emeric-salmon-admin-v1"];
-const ASSET_VERSION = "20261209-sql-migration-v1";
+const ASSET_VERSION = "20261209-search-light-v2";
 const API_BASE = "api";
 const EVENT_PHOTO_FOLDER_ID = "photos-evenements";
 const IS_LOCAL_MODE = ["localhost", "127.0.0.1", ""].includes(window.location.hostname) || window.location.protocol === "file:";
@@ -5069,6 +5069,8 @@ function renderContacts() {
   const filters = contactSearchFilters();
   const sql=sqlContactScreen.active;
   const remote=sql?sqlScreenPage(filters):null;
+  const pending=sql&&sqlContactScreen.pending;
+  const unavailable=sql&&!!sqlContactScreen.error;
   const contacts=sql?remote.rows:filteredContacts();
   const total=sql?remote.total:contacts.length;
   const people=sql?remote.people:adminState.localContacts.filter(item=>item.entityType!=="institution").length;
@@ -5084,11 +5086,11 @@ function renderContacts() {
   const activeListError = !sql&&activeList?savedListPreview(activeList,normalizeSavedContactSearches(adminState.savedContactSearches)).error:"";
   return `<div class="contacts-admin contact-search-page">
     ${contactDeletionProgress&&!sql ? renderContactDeletionProgress() : ""}
-    ${sql?'<section class="admin-panel" role="status">Mode SQL de recette isolée. '+(sqlContactScreen.pending?'Recherche en cours…':sqlContactScreen.error?text(sqlContactScreen.error)+' <button type="button" class="secondary-action compact" data-sql-contact-retry>Réessayer</button>':'Résultats SQL — aucune écriture dans le JSON.')+'</section>':""}
+    ${sql?'<section class="admin-panel" role="status">Mode SQL. '+(sqlContactScreen.pending?'Recherche en cours…':sqlContactScreen.error?text(sqlContactScreen.error)+' <button type="button" class="secondary-action compact" data-sql-contact-retry>Réessayer</button>':'Résultats SQL — '+(remote.performance?.lightweight?'moteur léger':'moteur de compatibilité')+(Number.isFinite(remote.performance?.endpointMs)?' · '+Math.round(remote.performance.endpointMs)+' ms':'')+'.')+'</section>':""}
     ${activeListError?`<section class="saved-list-error" role="alert">⚠ Liste indisponible : ${text(activeListError)}. Vérifiez les listes sources dans « Listes de contacts ».</section>`:""}
     <section class="contact-search-panel">
       <header class="contact-search-head">
-        <div><h2>Contacts</h2><p>${total} résultat(s) sur ${people} personne(s)</p></div>
+        <div><h2>Contacts</h2><p role="status">${pending?'Recherche en cours…'+(people?' · '+people+' personne(s) en base':''):unavailable?'Recherche indisponible.':total+' résultat(s) sur '+people+' personne(s)'}</p></div>
         <div class="contact-search-head-actions"><button class="secondary-action compact contact-create-shortcut" type="button" data-contact-create-shortcut aria-label="Créer un nouveau contact">+ Nouveau contact</button><button class="secondary-action compact" type="button" data-admin-section="contact-io">Import / export</button><button class="secondary-action compact" type="button" data-bulk-shortcut>Mise à jour de fiches</button></div>
       </header>
       <form class="contact-search-primary-actions" data-admin-filter="contacts">
@@ -5104,7 +5106,7 @@ function renderContacts() {
         ${renderContactKeywordFilters(filters)}
         ${renderContactDynamicFilters(filters)}
         ${renderContactFilterChips(filters)}
-        ${renderContactPagination({ ...filters, page }, total)}
+        ${pending||unavailable?"":renderContactPagination({ ...filters, page }, total)}
       </form>
       <div class="contact-search-quick-actions">${adminFilters.activeSavedContactSearchId?`<span class="contact-current-search">Recherche enregistrée active</span>`:""}<button type="button" class="secondary-action compact" data-contact-save-search>Enregistrer la recherche</button><button type="button" class="secondary-action compact" data-admin-section="saved-contact-searches">Gérer mes listes</button></div>
       <div class="contact-saved-popover-wrap">
@@ -5116,8 +5118,8 @@ function renderContacts() {
       <section class="admin-list contact-result-list">
         <div class="contact-selection-toolbar">
           <strong>${selectedCount} contact(s) sélectionné(s)</strong>
-          <button class="secondary-action compact" type="button" data-contact-select-page>Sélectionner cette page</button>
-          <button class="secondary-action compact" type="button" data-contact-select-filtered>Sélectionner les ${total} résultats</button>
+          <button class="secondary-action compact" type="button" data-contact-select-page ${pending||unavailable?"disabled":""}>Sélectionner cette page</button>
+          <button class="secondary-action compact" type="button" data-contact-select-filtered ${pending||unavailable?"disabled":""}>${pending?"Calcul des résultats…":"Sélectionner les "+total+" résultats"}</button>
           <button class="secondary-action compact" type="button" data-contact-clear-selection>Vider</button>
           <button class="secondary-action compact" type="button" data-contact-list-from-selection ${selectedCount?"":"disabled"}>Créer une liste avec la sélection</button>
           ${isAdmin() ? `<button class="secondary-action compact danger" type="button" data-delete-selected-contacts ${selectedCount ? "" : "disabled"}>Supprimer la sélection</button>` : ""}
@@ -5126,9 +5128,9 @@ function renderContacts() {
         ${pageContacts.map((contact) => `<article class="contact-result-row ${selected?.id === contact.id ? "is-active" : ""}">
           <label class="contact-result-check"><input type="checkbox" data-contact-select="${attr(contact.id)}" ${isContactSelected(contact, filters) ? "checked" : ""} aria-label="Sélectionner ${attr(contactDisplayName(contact))}" /></label>
           <button class="contact-result-card" type="button" data-open-contact="${attr(contact.id)}"><span class="contact-result-avatar" aria-hidden="true">${text(`${contact.firstName || ""} ${contact.lastName || contact.usageName || ""}`.trim().split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join("").toUpperCase() || "?")}</span><span class="contact-result-copy"><strong>${text(contactDisplayName(contact))}</strong><span>${text([contact.email, contact.mobile || contact.phone, contact.city].filter(Boolean).join(" · "))}</span><em>${text(contact.usageName && contact.birthName && contact.usageName !== contact.birthName ? `Usage ${contact.usageName} · naissance ${contact.birthName}` : contact.category || "autre")}</em></span></button>
-        </article>`).join("") || empty("Aucun contact.")}
+        </article>`).join("") || empty(pending?"Recherche en cours…":unavailable?"Recherche indisponible.":"Aucun contact.")}
       </section>
-      <section class="admin-detail contact-sticky-detail"><button type="button" class="contact-mobile-back secondary-action compact" data-contact-mobile-back>← Retour aux résultats</button>${selected ? renderContactForm(selected) : empty("Aucun contact.")}</section>
+      <section class="admin-detail contact-sticky-detail"><button type="button" class="contact-mobile-back secondary-action compact" data-contact-mobile-back>← Retour aux résultats</button>${selected ? renderContactForm(selected) : empty(pending?"Recherche en cours…":unavailable?"Recherche indisponible.":"Aucun contact.")}</section>
     </div>
   </div>`;
 }
@@ -10769,7 +10771,7 @@ async function refreshSharedState() {
       const adminVersionData = await apiJson("admin.php?action=version");
       const remoteAdminVersion = String(adminVersionData.version || "");
       if (adminStateVersion && remoteAdminVersion && remoteAdminVersion !== adminStateVersion) {
-        if(sqlContactScreen.active&&sqlScreenDirty())return;
+        if(sqlContactScreen.active&&(sqlScreenDirty()||sqlContactScreen.pending))return;
         await loadAdminStateFromApi();
       } else if (remoteAdminVersion) {
         adminStateVersion = remoteAdminVersion;
