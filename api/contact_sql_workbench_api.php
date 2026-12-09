@@ -41,6 +41,20 @@ try {
         $savedRevision = contact_sql_stage_edit(db(), $patch, $ordinal, $revision);
         json_response(['ok'=>true,'verified'=>true,'revision'=>(string) $savedRevision]);
     }
+    if (in_array($action, ['search-page','search-select','search-export','search-count'], true)) {
+        if (!defined('SITE_SQL_CONTACT_FILTERS') || SITE_SQL_CONTACT_FILTERS !== true
+            || !db()->query('SELECT id FROM migration_contact_index_ready_v1 WHERE id=1')->fetchColumn()) {
+            json_response(['ok'=>false,'error'=>'Index de recherche non disponible sur cette copie.'], 503);
+        }
+        require_once __DIR__ . '/contact_sql_search.php';
+        $plan = contact_sql_search_plan($input);
+        [$status, $response] = contact_sql_search_reply($plan, contact_sql_read(db(), $plan));
+        http_response_code($status);
+        header('Content-Type: application/json; charset=utf-8');
+        header('X-Content-Type-Options: nosniff');
+        echo $response;
+        exit;
+    }
     if (!in_array($action, ['page','by-ordinal'], true)) {
         throw new InvalidArgumentException('Action inconnue.');
     }

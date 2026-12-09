@@ -151,3 +151,38 @@ périmée et la relecture. Elle vérifie aussi que le miroir et le JSON source
 restent inchangés. Deux processus PHP concurrents sont également testés : un
 seul enregistrement réussit pour la même révision. La recette sur copie
 restaurée reste une condition de bascule.
+
+## Index des mots-clés et parité des sélections
+
+Procédure à exécuter **uniquement sur la copie isolée**, après vérification
+du miroir et création de la copie de travail. Ne pas laisser un nouveau
+stockage modifier noms, villes, mots-clés, état décès ou type de fiche tant
+que ces écritures ne maintiennent pas l'index dans la même transaction.
+
+1. Appliquer `migration/contact_keyword_index.sql` dans la base de test.
+2. Exporter le miroir sans en-tête, tabulé et trié : `SELECT ordinal,
+   HEX(payload) FROM migration_contacts_v1 ORDER BY ordinal`. L'export est
+   privé, tout comme la projection ; ne pas le placer dans le dossier web.
+3. Projeter les mots-clés et l'état décès avec les règles du client de ce
+   dépôt. Vérifier la réussite de la commande avant d'utiliser sa sortie :
+
+       node migration/contact_keyword_projection.cjs contacts.tsv > projection.jsonl
+
+4. Depuis la copie de test (configuration PHP de cette copie uniquement) :
+
+       php migration/load_contact_keyword_index.php projection.jsonl
+
+   L'import vérifie l'empreinte de chaque ligne, le nombre de fiches et le
+   caractère vide de l'index avant de le déclarer prêt. Une erreur annule la
+   transaction ; un fichier partiel n'est pas activé.
+5. Pour l'atelier seulement, activer explicitement
+   `SITE_SQL_CONTACT_FILTERS` en plus de `SITE_SQL_CONTACT_WORKBENCH`.
+   L'atelier affiche alors inclusion OU/ET, exclusions et affichage des
+   contacts décédés. Les institutions restent exclues de ce mode Contacts.
+
+Les actions de test `search-page`, `search-select`, `search-export` et
+`search-count` partagent le même ensemble de critères. `search-select`
+renvoie les ordinaux par page et `search-export` les objets JSON par page ;
+c'est un contrat d'intégration, **pas** encore la migration des exports
+Excel ou des envois. Les dates, champs personnalisés, listes sauvegardées,
+activité liée et mode de tri de l'écran d'origine ne sont pas basculés.

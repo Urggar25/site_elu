@@ -8,6 +8,10 @@
   const token = document.querySelector('meta[name="contact-workbench-token"]').content;
   const keys = ["email", "phone", "mobile", "notes"];
   let selection = null, busyEdit = false, mustReload = false;
+  const keywordsEnabled = Boolean(filters.querySelector?.('[name="keywordMode"]'));
+  const keywordIds = value => [...new Set(String(value || "").split(/[,;]/).map(v=>
+    v.trim().normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase().replace(/[^a-z0-9]+/g,"-")
+      .replace(/^-|-$/g,"") || "item").filter(id=>id!=="item"))].slice(0,100);
   let activeFilters = {}, cursors = [null], nextCursor = null, listRequest = 0, busyList = false;
 
   async function request(action, fields = {}) {
@@ -55,7 +59,7 @@
     refreshControls();
     listStatus.textContent = "Recherche en cours…";
     try {
-      const data = await request("page", {limit: 30, ...query, after: stack.at(-1) || "0"});
+      const data = await request(keywordsEnabled ? "search-page" : "page", {limit: 30, ...query, after: stack.at(-1) || "0"});
       if (thisRequest !== listRequest) return;
       rows.replaceChildren();
       for (const item of data.records) {
@@ -128,6 +132,11 @@
   filters.addEventListener("submit", event => {
     event.preventDefault();
     const query = Object.fromEntries([...new FormData(filters)].map(([k, v]) => [k, v.trim()]).filter(([,v]) => v));
+    if (keywordsEnabled) {
+      query.keywordIds=keywordIds(query.keywordIds);
+      query.keywordExcludeIds=keywordIds(query.keywordExcludeIds);
+      query.includeDeceased=query.includeDeceased==="1";
+    }
     loadPage(query, [null]);
   });
   previous.addEventListener("click", () => loadPage(activeFilters, cursors.slice(0, -1)));

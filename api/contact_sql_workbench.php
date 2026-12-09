@@ -27,8 +27,8 @@ header('Referrer-Policy: no-referrer');
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="contact-workbench-token" content="<?= $token ?>">
 <title>Atelier SQL • Site Député</title>
-<link rel="stylesheet" href="../assets/contact-sql-workbench.css?v=1">
-<script src="../assets/contact-sql-workbench.js?v=1" defer></script>
+<link rel="stylesheet" href="../assets/contact-sql-workbench.css?v=2">
+<script src="../assets/contact-sql-workbench.js?v=2" defer></script>
 </head>
 <body>
 <main>
@@ -41,6 +41,12 @@ header('Referrer-Policy: no-referrer');
 <label>Commune exacte <input name="city" maxlength="255"></label>
 <label>Début du nom <input name="lastNamePrefix" maxlength="255"></label>
 <label>Début du prénom <input name="firstNamePrefix" maxlength="255"></label>
+<?php if (defined('SITE_SQL_CONTACT_FILTERS') && SITE_SQL_CONTACT_FILTERS === true): ?>
+<label>Mots-clés à inclure <input name="keywordIds" placeholder="Séparés par une virgule"></label>
+<label>Mots-clés à exclure <input name="keywordExcludeIds" placeholder="Séparés par une virgule"></label>
+<label>Correspondance <select name="keywordMode"><option value="OR">Au moins un</option><option value="AND">Tous</option></select></label>
+<label><span>Inclure les fiches décédées</span><input name="includeDeceased" type="checkbox" value="1"></label>
+<?php endif; ?>
 <button type="submit">Rechercher</button>
 </form>
 <p id="list-status" role="status" aria-live="polite"></p>

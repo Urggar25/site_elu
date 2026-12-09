@@ -35,9 +35,16 @@ USE synthetic_migration;
 CREATE TABLE users (id INT PRIMARY KEY, role VARCHAR(30) NOT NULL);
 INSERT INTO users VALUES (1,'admin'),(2,'moderator');
 CREATE TABLE admin_state (id INT PRIMARY KEY,state_json LONGTEXT NOT NULL) ENGINE=InnoDB;
-INSERT INTO admin_state VALUES (1,'{"localContacts":[{"id":"SYNTH_A","firstName":"Élo","lastName":"FICTIF","city":"Lure","phone":"00123","custom":{"kept":[]}},{"id":"SYNTH_B","firstName":"Zoé","city":"Lure"}]}');
+INSERT INTO admin_state VALUES (1,'{"localContacts":[
+{"id":"SYNTH_A","firstName":"Élo","lastName":"FICTIF","city":"Lure","phone":"00123","custom":{"kept":[]},"keywords":["Éducation","sport"]},
+{"id":"SYNTH_B","firstName":"Zoé","city":"Lure","tags":[{"label":"Education"}]},
+{"id":"SYNTH_DEAD","city":"Lure","keywords":["décès","sport"]},
+{"id":"SYNTH_INST","city":"Lure","entityType":"institution","keywords":["Éducation"]},
+{"id":"SYNTH_EXCLUDED","city":"Lure","keywords":["education","sport","archive"]},
+{"id":"SYNTH_OTHER","city":"Vesoul","keywords":["sport"]}
+]}');
 SQL
-cat "$here/contacts_set_based.sql" "$here/contacts_write_rehearsal.sql" >>"$work/fixture.sql"
+cat "$here/contacts_set_based.sql" "$here/contacts_write_rehearsal.sql" "$here/contact_keyword_index.sql" >>"$work/fixture.sql"
 "$base/bin/mariadbd" --no-defaults --bootstrap --basedir="$base" --datadir="$work/data" \
     --skip-networking <"$work/fixture.sql" >"$work/bootstrap.log" 2>&1 || { cat "$work/bootstrap.log" >&2; exit 1; }
 "$base/bin/mariadbd" --no-defaults --basedir="$base" --datadir="$work/data" --socket='' \
@@ -64,10 +71,14 @@ CREATE USER 'rehearsal_cli'@'127.0.0.1' IDENTIFIED BY '$dbauth';
 GRANT SELECT ON synthetic_migration.users TO 'rehearsal_cli'@'127.0.0.1';
 GRANT SELECT, UPDATE ON synthetic_migration.migration_contacts_work_v1 TO 'rehearsal_cli'@'127.0.0.1';
 GRANT INSERT ON synthetic_migration.migration_contacts_journal_v1 TO 'rehearsal_cli'@'127.0.0.1';
+GRANT SELECT ON synthetic_migration.migration_contact_search_v1 TO 'rehearsal_cli'@'127.0.0.1';
+GRANT SELECT ON synthetic_migration.migration_contact_keyword_v1 TO 'rehearsal_cli'@'127.0.0.1';
+GRANT SELECT ON synthetic_migration.migration_contact_index_ready_v1 TO 'rehearsal_cli'@'127.0.0.1';
 SQL
 cat >"$work/site/api/db.php" <<PHP
 <?php
 define('SITE_SQL_CONTACT_WORKBENCH', true);
+define('SITE_SQL_CONTACT_FILTERS', true);
 define('SITE_SESSION_NAME', 'rehearsal_contacts');
 define('DB_NAME', 'synthetic_migration');
 define('DB_HOST', '127.0.0.1');
@@ -94,6 +105,29 @@ post() {
   http -b "$admin" -H "X-Contact-Workbench-Token: $token" -H 'Content-Type: application/json' --data "$data" -o "$work/$out" "$api"
 }
 [[ $(http -b "$admin" -H 'Content-Type: application/json' --data '{"action":"page"}' -o "$work/no-csrf" "$api") == 403 ]]
+[[ $(post '{"action":"search-page"}' before-index.json) == 503 ]]
+"${client[@]}" --batch --raw --skip-column-names synthetic_migration \
+  -e 'SELECT ordinal,HEX(payload) FROM migration_contacts_v1 ORDER BY ordinal' >"$work/index.tsv"
+node "$here/contact_keyword_projection.cjs" "$work/index.tsv" >"$work/index.jsonl"
+sed '1 s/"sha256":"./"sha256":"z/' "$work/index.jsonl" >"$work/index-invalid.jsonl"
+load_index() {
+  "$php" -r '
+    require $argv[1];
+    $db = new PDO("mysql:host=127.0.0.1;port=".$argv[2].";dbname=synthetic_migration;charset=utf8mb4","root","",[
+        PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false
+    ]);
+    try { echo json_encode(contact_index_load($db,fopen($argv[3],"rb"))) ."\n"; }
+    catch (Throwable $e) { fwrite(STDERR,"Fixture index load refused.\n"); exit(2); }
+  ' "$here/load_contact_keyword_index.php" "$dbport" "$1"
+}
+if load_index "$work/index-invalid.jsonl" 2>/dev/null; then exit 6; fi
+load_index "$work/index.jsonl" >"$work/index-report.json"
+[[ $(post '{"action":"search-page","city":"Lure","keywordIds":["education","sport"],"keywordExcludeIds":["archive"]}' search-page.json) == 200 ]]
+[[ $(post '{"action":"search-select","city":"Lure","keywordIds":["education","sport"],"keywordExcludeIds":["archive"]}' search-select.json) == 200 ]]
+[[ $(post '{"action":"search-export","city":"Lure","keywordIds":["education","sport"],"keywordExcludeIds":["archive"]}' search-export.json) == 200 ]]
+[[ $(post '{"action":"search-count","city":"Lure","keywordIds":["education","sport"],"keywordExcludeIds":["archive"]}' search-count.json) == 200 ]]
+[[ $(post '{"action":"search-select","city":"Lure","keywordIds":["education","sport","education"],"keywordMode":"AND","keywordExcludeIds":["archive"]}' search-and.json) == 200 ]]
+[[ $(post '{"action":"search-select","city":"Lure","includeDeceased":true,"keywordIds":["deces","education"],"keywordExcludeIds":["education"]}' search-dead.json) == 200 ]]
 [[ $(post '{"action":"page","limit":1,"city":"Lure"}' listing.json) == 200 ]]
 [[ $(post '{"action":"page","limit":1,"city":"Lure","after":"1"}' following.json) == 200 ]]
 [[ $(post '{"action":"save","ordinal":"1","revision":"1","patch":{"phone":"00097"}}' saved.json) == 200 ]]
@@ -126,6 +160,13 @@ assert read("following")["records"][0]["contact"]["id"]=="SYNTH_B"
 assert read("saved")=={"ok":True,"verified":True,"revision":"2"}
 assert read("reload")["record"]["contact"]["phone"]=="00097"
 assert read("reload")["record"]["contact"]["custom"]["kept"]==[]
+assert read("index-report")=={"indexedContacts":6,"indexedTerms":9}
+def ords(name): return [r["ordinal"] for r in read(name)["records"]]
+assert ords("search-page")==ords("search-export")==read("search-select")["ordinals"]==["1","2"]
+assert read("search-count")["total"]==2
+assert read("search-and")["ordinals"]==["1"]
+assert read("search-dead")["ordinals"]==["3"]
+
 assert sorted((w/("race-"+k+".status")).read_text() for k in ("a","b"))==["200","409"]
 assert (w/"preservation.txt").read_text().splitlines()==["2","2","00123","00123"]
 print("HTTP rehearsal OK: default-off, session/role/CSRF, paging, save/two-writer conflict/re-read, raw mirror and source untouched.")
