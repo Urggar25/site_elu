@@ -27,7 +27,10 @@ const context = {
   normalizedContactKeywordIds:items=>Array.isArray(items)?items:[]
 };
 vm.createContext(context);
-vm.runInContext(source.slice(start,end),context);
+const ruleStart = source.indexOf("function normalizeContactExtraRules(");
+const ruleEnd = source.indexOf("\n}", ruleStart);
+assert(ruleStart >= 0 && ruleEnd > ruleStart, "Extra rules normalizer missing");
+vm.runInContext(source.slice(ruleStart, ruleEnd + 2) + "\n" + source.slice(start,end),context);
 const lists=context.normalizeSavedContactSearches(entries);
 const find=id=>lists.find(list=>list.id===id);
 const members=id=>Array.from(context.savedListPreview(find(id),lists).contacts,entry=>entry.id).sort().join(",");
@@ -40,7 +43,7 @@ assert.match(context.savedListPreview(find("missing"),lists).error,/source|exist
 assert.match(context.savedListPreview(find("cycle1"),lists).error,/circulaire/i);
 assert.equal(context.savedListWouldCycle("A",["hybrid"],lists),true);
 assert.equal(context.savedListWouldCycle("hybrid",["union"],lists),false);
-assert.equal(context.savedListHasDependents("A",lists).length,4);
+assert.deepEqual(Array.from(context.savedListHasDependents("A",lists), item=>item.id).sort(), ["cycle1","difference","intersection","missing","union"]);
 assert.equal(context.normalizeSavedContactSearches(Array.from({length:225},(_,i)=>({id:"item-"+i}))).length,225);
 assert.equal(context.savedContactSearchLabel(find("hybrid")).includes("hybride"),true);
 console.log("12 tests de listes de contacts : OK");
