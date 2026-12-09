@@ -469,3 +469,47 @@ async function sqlScreenKeywordCommit(preview) {
   await sqlScreenAfterBulk();
   return data;
 }
+/** Restartable build of the server identity index used by the Excel update (one bounded step per call). */
+async function sqlScreenExcelPrepare(progress) {
+  for(let step=0;step<5000;step++){
+    const data=await sqlScreenBulk({action:"bulk-identity"},false);
+    if(!Number(data.remaining))return;
+    await progress("Préparation de l’index d’identité : "+(Number(data.total)-Number(data.remaining))+" / "+data.total+" fiches");
+  }
+  throw new Error("Préparation de l’index d’identité interrompue.");
+}
+/**
+ * Server-side matching for bulkEvaluateExcelProgressive: only the identities read in the file are
+ * looked up, by batches, and only the fields the preview needs are returned.
+ */
+async function sqlScreenExcelIndex(rows,mapping,mode,scope,listId,progress) {
+  const columns=bulkColumns([],mode,mapping),third=mode==="birth"?"birthDate":"city",counts=new Map();
+  rows.forEach(row=>{
+    const key=bulkKey(row[columns.lastName],row[columns.firstName],row[columns[third]],mode);
+    if(key)counts.set(key,(counts.get(key)||0)+1);
+  });
+  // Une identité répétée dans le fichier est refusée sans recherche.
+  const keys=[...counts].filter(([,n])=>n===1).map(([key])=>key);
+  const fields=[...new Set(mapping.filter(id=>id&&!id.startsWith("match_")&&id!=="address_auto"))];
+  const scopeInput=sqlScreenBulkScope(scope,listId);
+  await sqlScreenExcelPrepare(progress);
+  const index=new Map(),globalIndex=new Map(),contacts=new Map();
+  const push=(map,key,contact)=>{if(!map.has(key))map.set(key,[]);if(!map.get(key).includes(contact))map.get(key).push(contact);};
+  let scopeCount=0;
+  for(let i=0;i===0||i<keys.length;i+=1000){
+    await progress("Recherche des fiches existantes : "+Math.min(i,keys.length)+" / "+keys.length+" identités");
+    const data=await sqlScreenBulk({action:"bulk-match",mode,keys:keys.slice(i,i+1000),fields,scope:scopeInput},false);
+    scopeCount=Number(data.scopeCount)||0;
+    (data.contacts||[]).forEach(row=>{
+      const id="sql-row:"+row.ordinal;
+      if(!contacts.has(id))contacts.set(id,{...row.contact,id,_sql:{ordinal:String(row.ordinal),revision:String(row.revision),inScope:row.inScope===true}});
+    });
+    (data.matches||[]).forEach(match=>{
+      const contact=contacts.get("sql-row:"+match.ordinal);
+      if(!contact)throw new Error("Réponse de rapprochement incohérente.");
+      push(globalIndex,match.key,contact);
+      if(contact._sql.inScope)push(index,match.key,contact);
+    });
+  }
+  return {index,globalIndex,scopeCount,contacts};
+}

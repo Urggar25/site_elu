@@ -345,7 +345,29 @@ permanences, institutions et dossiers décès ; elle est refusée si un lien est
 partagé avec un doublon hors sélection ou s'il reste une référence ailleurs.
 Limites : 300 000 fiches supprimées, 50 000 fiches pour les mots-clés, 20 000
 membres pour une liste, 500 corrections d'encodage par requête.
-La mise à jour de fiches depuis un fichier Excel n'est pas encore raccordée.
+
+### Mise à jour de fiches depuis un fichier (Excel/CSV)
+
+`api/contact_sql_excel.php` (actions `bulk-identity`, `bulk-match`, `bulk-update`)
+remplace l'index construit dans le navigateur. La clé d'identité est celle de
+`bulk-contact-update.js` (nom, nom d'usage ou de naissance + premier prénom +
+commune ou date de naissance) ; la CI compare les clés PHP à celles du JavaScript.
+Les tables dérivées `migration_contact_identity_v1` et
+`migration_contact_identity_state_v1` sont créées au premier usage et
+reconstructibles : chaque entrée garde la révision dont elle provient, toute
+entrée absente ou périmée est recalculée sous le verrou d'index avant une
+recherche ou une écriture. La première prévisualisation construit l'index par pas
+de 5 000 fiches (environ 80 appels pour 407 425 fiches), les suivantes ne
+recalculent que les fiches modifiées. Extension PHP `intl` requise.
+
+Seules les identités du fichier sont recherchées, par lots de 1 000, et seuls les
+champs utiles à la prévisualisation sont renvoyés. L'enregistrement se fait par
+lots de 200 fiches, chacun atomique, avec reçu, journal et relecture : une fiche
+modifiée depuis la prévisualisation ou un homonyme créé entre-temps annule le lot
+et arrête l'import, sans fusion ni création au hasard. Les lots déjà enregistrés
+restent valides ; une nouvelle prévisualisation les montre inchangés.
+L'identifiant historique d'une fiche n'est jamais réécrit (les fiches créées
+reçoivent un identifiant `SQL_…`).
 
 Test sur données fictives (service MariaDB jetable, la base `bulktest_migration`
 est supprimée puis recréée) : `CONTACT_BULK_TEST_DB_HOST=127.0.0.1

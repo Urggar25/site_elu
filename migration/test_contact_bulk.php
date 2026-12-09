@@ -46,6 +46,28 @@ contact_bulk_scalars(json_decode('{"a":{"B":["x",12]},"long":"'.str_repeat('z', 
 bulk_assert(isset($refs['a'], $refs['B'], $refs['x'], $refs['12'], $refs['long']) && count($refs) === 5, 'Inventaire des références');
 echo "Contact SQL bulk rules OK\n";
 
+// Identity keys: expected values produced by bulkKey in bulk-contact-update.js.
+require __DIR__.'/../api/contact_sql_excel.php';
+foreach ([
+    ["DUPONT", "Jean", "Lure", "city", "[\"dupont\",\"jean\",\"lure\"]"],
+    ["D'ARTAGNAN-Été", "  Jean-Pierre  Marie", "Saint-Étienne", "city", "[\"d artagnan ete\",\"jean pierre\",\"saint etienne\"]"],
+    ["Œuvre", "Ægir", "L’Haÿ-les-Roses", "city", "[\"uvre\",\"gir\",\"l hay les roses\"]"],
+    ["İnce", "Zoé;Anne", "Paris 15e", "city", "[\"ince\",\"zoe\",\"paris 15e\"]"],
+    ["Müller", "Jean Paul", "45123", "birth", "[\"muller\",\"jean\",\"2023-07-16\"]"],
+    ["Müller", "Jean", "03/07/1980", "birth", "[\"muller\",\"jean\",\"1980-07-03\"]"],
+    ["Müller", "Jean", "1980-7-3T00:00", "birth", "[\"muller\",\"jean\",\"1980-07-03\"]"],
+    ["Müller", "Jean", 29405, "birth", "[\"muller\",\"jean\",\"1980-07-03\"]"],
+    ["0", "0", "0", "city", "[\"0\",\"0\",\"0\"]"],
+    ["", "Jean", "Lure", "city", ""],
+    ["Ｆｕｌｌ", "ｗｉｄｔｈ", "Ｌｕｒｅ", "city", ""]
+] as [$name, $first, $third, $mode, $expected]) {
+    bulk_assert(contact_excel_key($name, $first, $third, $mode) === $expected, 'Clé d’identité '.$name.' / '.$third);
+}
+bulk_assert(contact_excel_contact_keys(['lastName' => 'Martin', 'usageName' => 'MARTIN', 'birthName' => 'Durand', 'firstName' => 'Léa Anne', 'city' => 'Lure'], 'city')
+    === ['["martin","lea","lure"]', '["durand","lea","lure"]'], 'Clés de la fiche (nom, usage, naissance)');
+bulk_assert(contact_excel_contact_keys(['lastName' => 'Martin', 'firstName' => 'Léa', 'birthDate' => '1980-07-03'], 'birth') === ['["martin","lea","1980-07-03"]'], 'Clé par date de naissance');
+echo "Contact SQL identity keys OK\n";
+
 $host = getenv('CONTACT_BULK_TEST_DB_HOST');
 if (!$host) {echo "MariaDB non configuré : test d'intégration ignoré.\n"; exit(0);}
 
@@ -163,6 +185,53 @@ bulk_assert(!in_array('C1', $after['savedContactSearches'][1]['includeIds'], tru
 bulk_assert((string)$db->query("SELECT JSON_TYPE(JSON_EXTRACT(state_json,'$.calendarEvents[0].extra')) FROM migration_admin_metadata_v1")->fetchColumn() === 'OBJECT', 'Objet vide des métadonnées conservé');
 bulk_assert(count($after['activityLog']) >= 6, 'Activité journalisée');
 bulk_throws(fn() => contact_bulk_dispatch($db, ['action' => 'bulk-retire', 'receipt' => $receipt(), 'scope' => ['ordinals' => ['1'], 'expected' => 1]], $admin), ContactSqlRevisionConflict::class, 'Fiche déjà retirée');
+
+// Excel update: identity index, server matching, verified batches.
+do {$step = contact_bulk_dispatch($db, ['action' => 'bulk-identity'], $moderator);} while ($step['remaining'] > 0);
+bulk_assert((int)$db->query('SELECT COUNT(*) FROM migration_contact_identity_state_v1')->fetchColumn() === 8, 'Index d’identité préparé');
+$key = static fn(string $n, string $f, string $c): string => contact_excel_key($n, $f, $c, 'city');
+$all = ['filters' => ['includeDeceased' => true]];
+$match = static fn(array $keys, array $scope) => contact_bulk_dispatch($db, ['action' => 'bulk-match', 'mode' => 'city', 'keys' => $keys, 'fields' => ['email'], 'scope' => $scope], $moderator);
+$found = $match([$key('MARTIN', 'Zoé', 'Lure'), $key('Dupont', 'Paul', 'LURE'), $key('DUPONT', 'Jean', 'Lure'), $key('NOUVEAU', 'Léa', 'Lure')], $all);
+$pairs = array_map(static fn($m) => $m['key'].'='.$m['ordinal'], $found['matches']);
+sort($pairs);
+bulk_assert($pairs === [$key('Dupont', 'Paul', 'LURE').'=5', $key('MARTIN', 'Zoé', 'Lure').'=2'], 'Rapprochement exact, fiche retirée ignorée');
+bulk_assert($found['scopeCount'] === 5 && count($found['contacts']) === 2 && $found['contacts'][0]['inScope'] === true, 'Périmètre complet');
+bulk_assert(!property_exists($found['contacts'][0]['contact'], 'custom'), 'Seuls les champs utiles sont renvoyés');
+$scoped = $match([$key('DUPONT', 'Paul', 'Lure')], $lure);
+bulk_assert($scoped['contacts'][0]['inScope'] === false, 'Fiche hors périmètre signalée');
+$r2 = $revision(2);
+$batch = ['action' => 'bulk-update', 'mode' => 'city', 'receipt' => $receipt(),
+    'items' => [['ordinal' => '2', 'revision' => (string)$r2, 'changes' => ['email' => 'zoe@example.test', 'lastName' => 'MARTIN-DURAND', 'keywords' => ['Culture', 'Bénévole', 'Import'], 'tags' => ['ignoré']]]],
+    'creates' => [['row' => 4, 'fields' => ['firstName' => 'Léa', 'lastName' => 'NOUVEAU', 'city' => 'Lure', 'keywords' => ['Import']]]]];
+$applied = contact_bulk_dispatch($db, $batch, $moderator);
+bulk_assert($applied['updated'] === 1 && $applied['created'] === 1, 'Lot enregistré');
+$p2 = $payload(2);
+bulk_assert($p2['email'] === 'zoe@example.test' && $p2['lastName'] === 'MARTIN-DURAND' && $p2['tags'] === ['Culture', 'Bénévole', 'Import'] && $revision(2) === $r2 + 1, 'Fiche mise à jour');
+bulk_assert($keywords(2) === ['benevole', 'culture', 'import'] && (string)$db->query('SELECT last_name FROM migration_contacts_work_v1 WHERE ordinal=2')->fetchColumn() === 'MARTIN-DURAND', 'Index et colonnes à jour');
+$new = (int)$db->query("SELECT ordinal FROM migration_contacts_work_v1 WHERE contact_id LIKE 'SQL\\_%'")->fetchColumn();
+$pn = $payload($new);
+bulk_assert($new > 8 && $pn['usageName'] === 'NOUVEAU' && $pn['category'] === 'autre' && $pn['keywords'] === ['Import'] && $keywords($new) === ['import'], 'Fiche créée');
+bulk_assert((int)$db->query("SELECT COUNT(*) FROM migration_contact_alias_v1 WHERE ordinal=$new")->fetchColumn() === 1, 'Alias de la fiche créée');
+bulk_assert(in_array('import', array_column($meta()['contactKeywords'], 'id'), true), 'Mot-clé importé enregistré');
+bulk_assert((int)$db->query("SELECT COUNT(*) FROM migration_contacts_journal_v1 WHERE ordinal=2 AND before_revision=$r2 AND after_payload_sha256<>REPEAT('0',64)")->fetchColumn() === 1, 'Journal de la mise à jour');
+$again = $match([$key('MARTIN', 'Zoé', 'Lure'), $key('MARTIN-DURAND', 'Zoé', 'Lure'), $key('Nouveau', 'Léa', 'Lure')], $all);
+$pairs = array_map(static fn($m) => $m['key'].'='.$m['ordinal'], $again['matches']);
+sort($pairs);
+$expectedPairs = [$key('MARTIN-DURAND', 'Zoé', 'Lure').'=2', $key('Nouveau', 'Léa', 'Lure').'='.$new];
+sort($expectedPairs);
+bulk_assert($pairs === $expectedPairs, 'Index d’identité suivi après écriture');
+bulk_assert(contact_bulk_dispatch($db, $batch, $moderator)['replayed'] === true && $revision(2) === $r2 + 1, 'Lot rejoué sans double écriture');
+bulk_throws(fn() => contact_bulk_dispatch($db, ['receipt' => $receipt(), 'creates' => []] + $batch, $moderator), ContactSqlRevisionConflict::class, 'Révision périmée refusée');
+bulk_throws(fn() => contact_bulk_dispatch($db, ['receipt' => $receipt(), 'items' => []] + $batch, $moderator), ContactSqlRevisionConflict::class, 'Homonyme créé entre-temps refusé');
+bulk_throws(fn() => contact_bulk_dispatch($db, ['action' => 'bulk-update', 'mode' => 'city', 'receipt' => $receipt(), 'items' => [['ordinal' => '4', 'revision' => (string)$revision(4), 'changes' => ['id' => 'X']]]], $moderator), ContactSqlProtected::class, 'Champ protégé refusé');
+bulk_throws(fn() => contact_bulk_dispatch($db, ['action' => 'bulk-update', 'mode' => 'city', 'receipt' => $receipt(), 'items' => [['ordinal' => '2', 'revision' => (string)$revision(2), 'changes' => ['email' => 'x@example.test']]],
+    'creates' => [['fields' => ['firstName' => 'Paul', 'lastName' => 'DUPONT', 'city' => 'Lure']]]], $moderator), ContactSqlRevisionConflict::class, 'Lot entier annulé');
+bulk_assert($payload(2)['email'] === 'zoe@example.test', 'Aucune écriture partielle');
+// A writer that ignores the identity index: the next lookup recomputes the stale entry.
+$db->exec("UPDATE migration_contacts_work_v1 SET payload=JSON_SET(payload,'$.city','Gray'),revision=revision+1 WHERE ordinal=4");
+$moved = $match([$key('PETIT', 'Hélène', 'Gray'), $key('PETIT', 'Hélène', 'Vesoul')], $all);
+bulk_assert(array_column($moved['matches'], 'ordinal') === ['4'] && $moved['matches'][0]['key'] === $key('PETIT', 'Hélène', 'Gray'), 'Index périmé recalculé');
 
 // Historical sources untouched.
 bulk_assert((string)$db->query('SELECT SHA2(GROUP_CONCAT(payload ORDER BY ordinal),256) FROM migration_contacts_v1')->fetchColumn() === $snapshot, 'Miroir inchangé');

@@ -75,17 +75,19 @@ function contact_bulk_in(): string
  * Resolve the perimeter with the very predicate used by the result list.
  * An explicit selection is a list of ordinals of the current working copy, never a business ID.
  */
-function contact_bulk_targets(PDO $db, $scope, array $metadata, int $max): array
+function contact_bulk_scope_filters($scope): array
 {
     if (!is_array($scope) || array_is_list($scope)) throw new InvalidArgumentException('Périmètre invalide.');
-    if (array_key_exists('ordinals', $scope)) {
-        $filters = ['selectedOrdinals' => $scope['ordinals'], 'includeDeceased' => true];
-    } else {
-        $filters = $scope['filters'] ?? null;
-        if (!is_array($filters) || ($filters && array_is_list($filters))) throw new InvalidArgumentException('Critères invalides.');
-        unset($filters['selectedOrdinals'], $filters['page'], $filters['perPage']);
-    }
-    $plan = contact_screen_plan($filters, $metadata);
+    if (array_key_exists('ordinals', $scope)) return ['selectedOrdinals' => $scope['ordinals'], 'includeDeceased' => true];
+    $filters = $scope['filters'] ?? null;
+    if (!is_array($filters) || ($filters && array_is_list($filters))) throw new InvalidArgumentException('Critères invalides.');
+    unset($filters['selectedOrdinals'], $filters['page'], $filters['perPage']);
+    return $filters;
+}
+
+function contact_bulk_targets(PDO $db, $scope, array $metadata, int $max): array
+{
+    $plan = contact_screen_plan(contact_bulk_scope_filters($scope), $metadata);
     $count = (int)contact_lifecycle_statement($db, 'SELECT COUNT(*)'.$plan['from'], $plan['args'])->fetchColumn();
     if (array_key_exists('expected', $scope) && $scope['expected'] !== null) {
         $expected = contact_sql_pos($scope['expected'], 'expected', 0, PHP_INT_MAX);
@@ -676,6 +678,13 @@ function contact_bulk_dispatch(PDO $db, array $input, array $actor): array
         case 'repair-scan': return contact_bulk_repair_scan($db, $input, $actor);
         case 'repair-candidates': return contact_bulk_repair_candidates($db, $input, $actor);
         case 'repair-apply': return contact_bulk_repair_apply($db, $input, $actor);
+        case 'bulk-identity':
+        case 'bulk-match':
+        case 'bulk-update':
+            require_once __DIR__.'/contact_sql_excel.php';
+            if ($input['action'] === 'bulk-identity') return contact_excel_prepare($db, $input, $actor);
+            if ($input['action'] === 'bulk-match') return contact_excel_match($db, $input, $actor);
+            return contact_excel_apply($db, $input, $actor);
     }
     throw new InvalidArgumentException('Opération groupée inconnue.');
 }

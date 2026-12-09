@@ -1,5 +1,5 @@
 /* Mise à jour de fiches — prévisualisation obligatoire, aucune création ni fusion automatique. */
-const bulkContactUpdate = { previewLoading: false, mode: "excel", file: null, headers: [], rows: [], sheet: "", mapping: [], matchMode: "city", scope: "all", listId: "", preview: null, createMissing: true, columnPolicies: [], importTagIds: [], importTagNew: "", ambiguityResolutions: {}, ambiguityPage: 0, busy: false, error: "", lastResult: "" };
+const bulkContactUpdate = { previewLoading: false, mode: "excel", file: null, headers: [], rows: [], sheet: "", mapping: [], matchMode: "city", scope: "all", listId: "", preview: null, createMissing: true, columnPolicies: [], importTagIds: [], importTagNew: "", ambiguityResolutions: {}, ambiguityPage: 0, busy: false, progress: "", error: "", lastResult: "" };
 
 function bulkNormalize(value) {
   return String(value ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[’']/g," ").replace(/[^a-z0-9]+/g," ").trim().replace(/\s+/g," ");
@@ -168,17 +168,21 @@ async function bulkEvaluateExcelProgressive(rows,mapping,mode,scopeContacts,opti
   if(!updates.length&&!options.createMissing&&!options.allowKeywords)throw new Error("Associez au moins une colonne à renseigner ou choisissez des mots-clés à appliquer.");
   if(new Set(updates.map(item=>item.id)).size!==updates.length)throw new Error("Un même champ est associé à plusieurs colonnes.");
   if(updates.some(item=>item.id==="address_auto")&&updates.some(item=>["streetNumber","streetName","streetNameFull"].includes(item.id)))throw new Error("Ne combinez pas l'adresse complète et ses colonnes séparées.");
-  const allContacts=options.allContacts||scopeContacts,index=new Map(),globalIndex=new Map();
+  // En mode SQL, les index arrivent du serveur (options.prebuilt) : aucune fiche n'est chargée en entier.
+  const allContacts=options.prebuilt?[]:(options.allContacts||scopeContacts);
+  const index=options.prebuilt?.index||new Map(),globalIndex=options.prebuilt?.globalIndex||new Map();
   const add=(map,contact)=>bulkContactKey(contact,mode).forEach(key=>{
     if(!map.has(key))map.set(key,[]);
     if(!map.get(key).some(c=>c.id===contact.id))map.get(key).push(contact);
   });
-  const allowedIds=new Set(scopeContacts.map(c=>c.id));
-  await bulkPreviewYield("Indexation des contacts : 0 / "+allContacts.length);
-  for(let j=0;j<allContacts.length;j++){
-    const c=allContacts[j];if(c.entityType==="institution")continue;
-    add(globalIndex,c);if(allowedIds.has(c.id))add(index,c);
-    if(j%2500===2499)await bulkPreviewYield("Indexation des contacts : "+(j+1)+" / "+allContacts.length);
+  if(!options.prebuilt){
+    const allowedIds=new Set(scopeContacts.map(c=>c.id));
+    await bulkPreviewYield("Indexation des contacts : 0 / "+allContacts.length);
+    for(let j=0;j<allContacts.length;j++){
+      const c=allContacts[j];if(c.entityType==="institution")continue;
+      add(globalIndex,c);if(allowedIds.has(c.id))add(index,c);
+      if(j%2500===2499)await bulkPreviewYield("Indexation des contacts : "+(j+1)+" / "+allContacts.length);
+    }
   }
   await bulkPreviewYield("Préparation des "+rows.length+" lignes…");
   const items=[],creates=[],matchedUnchanged=[],ambiguous=[],rejected=[],errors={unmatched:0,ambiguous:0,duplicate:0,unchanged:0,invalid:0,outsideScope:0};
@@ -246,7 +250,7 @@ async function bulkEvaluateExcelProgressive(rows,mapping,mode,scopeContacts,opti
     }
   }
   await bulkPreviewYield("Finalisation : "+rows.length+" lignes analysées");
-  return {items,creates,matchedUnchanged,ambiguous,rejected,errors,sourceRows:rows.length,scopeCount:scopeContacts.length};
+  return {items,creates,matchedUnchanged,ambiguous,rejected,errors,sourceRows:rows.length,scopeCount:options.prebuilt?options.prebuilt.scopeCount:scopeContacts.length};
 }
 function bulkImportKeywordSelection(existing=[],newText="") {
   const raw=[...(Array.isArray(existing)?existing:[]),...String(newText||"").split(/[,;\n]/)];
@@ -275,7 +279,7 @@ function bulkApplyImportKeywords(preview,labels) {
   if(!labels.length)return preview;
   const items=preview.items.map(item=>({...item,changes:{...item.changes}}));
   const creates=preview.creates.map(entry=>({...entry,contact:{...entry.contact}}));
-  const index=new Map((adminState.localContacts||[]).map(c=>[c.id,c]));
+  const index=preview.contactIndex||new Map((adminState.localContacts||[]).map(c=>[c.id,c]));
   items.forEach(item=>{
     const existing=index.get(item.id);
     if(!existing)return;
@@ -447,7 +451,7 @@ function bulkPreviewHtml(preview) {
   const updated=preview.items.slice(0,25).map(item=>'<tr><td>'+bulkEscape(item.name)+'</td><td>'+Object.entries(item.changes).map(([key,value])=>'<strong>'+bulkEscape(key)+'</strong> : '+bulkEscape(Array.isArray(value)?value.join(", "):value)).join(" · ")+'</td></tr>').join("");
   const newRows=creates.slice(0,Math.max(0,25-preview.items.length)).map(item=>'<tr><td>'+bulkEscape(item.name)+' <strong>(création)</strong></td><td>'+Object.entries(item.contact).filter(([key])=>!["id","comments","tags","createdAt","updatedAt"].includes(key)).map(([key,value])=>'<strong>'+bulkEscape(key)+'</strong> : '+bulkEscape(Array.isArray(value)?value.join(", "):value)).join(" · ")+'</td></tr>').join("");
   return '<section class="bulk-contact-card bulk-contact-preview"><h4>3. Vérification avant enregistrement</h4><p><strong>'+preview.items.length+' fiche(s) à modifier</strong> et <strong>'+creates.length+' fiche(s) à créer</strong> parmi '+preview.scopeCount+' contacts recherchés.</p>'+(preview.importKeywords?.length?'<p><strong>Mots-clés ajoutés : </strong>'+bulkEscape(preview.importKeywords.join(', '))+'</p>':'')+details+rejects+ambiguityReview+
-    (total?'<div class="bulk-contact-preview-table"><table><thead><tr><th>Contact</th><th>Données prévues</th></tr></thead><tbody>'+updated+newRows+'</tbody></table></div><p>Aperçu des 25 premiers contacts. Les cellules vides ne suppriment aucune donnée.</p><button type="button" class="primary-action" data-bulk-commit '+(state.busy?"disabled":"")+'>'+(state.busy?"Enregistrement…":"Confirmer "+preview.items.length+" modification(s) et "+creates.length+" création(s)")+'</button>':"<p>Aucune modification à enregistrer.</p>")+'</section>';
+    (total?'<div class="bulk-contact-preview-table"><table><thead><tr><th>Contact</th><th>Données prévues</th></tr></thead><tbody>'+updated+newRows+'</tbody></table></div><p>Aperçu des 25 premiers contacts. Les cellules vides ne suppriment aucune donnée.</p><button type="button" class="primary-action" data-bulk-commit '+(state.busy?"disabled":"")+'>'+(state.busy?"Enregistrement…":"Confirmer "+preview.items.length+" modification(s) et "+creates.length+" création(s)")+'</button>'+(state.busy&&state.progress?'<p class="bulk-preview-progress" role="status" aria-live="polite">'+bulkEscape(state.progress)+'</p>':""):"<p>Aucune modification à enregistrer.</p>")+'</section>';
 }
 function renderBulkContactUpdates() {
   const s=bulkContactUpdate;
@@ -455,10 +459,46 @@ function renderBulkContactUpdates() {
     '<div class="bulk-contact-modes"><button type="button" data-bulk-mode="excel" class="'+(s.mode==="excel"?"is-active":"")+'">À partir d’un Excel</button><button type="button" data-bulk-mode="tags" class="'+(s.mode==="tags"?"is-active":"")+'">Mots-clés en masse</button></div>'+
     bulkScopeSelector()+(s.error?'<p class="bulk-contact-error" role="alert">'+bulkEscape(s.error)+'</p>':"")+
     (s.lastResult?'<p class="bulk-contact-success" role="status">'+bulkEscape(s.lastResult)+'</p>':"")+
-    (s.mode==="excel"?(sqlContactScreen.active?'<section class="bulk-contact-card"><h4>Mise à jour depuis un fichier</h4><p>Le rapprochement d’un fichier Excel avec les fiches SQL n’est pas encore disponible sur ce stockage. Utilisez « Mots-clés en masse » ou l’import par identifiant.</p></section>':bulkExcelPanel()):bulkTagPanel())+'</section>';
+    (s.mode==="excel"?bulkExcelPanel():bulkTagPanel())+'</section>';
+}
+/** Fields sent for a creation: the server assigns the identifier, the dates and the derived tags. */
+function bulkSqlCreateFields(contact) {
+  const skipped=new Set(["id","createdAt","updatedAt","comments","tags","entityType","institutionId"]);
+  return Object.fromEntries(Object.entries(contact).filter(([key])=>!skipped.has(key)));
+}
+/** Atomic, receipted batches; the first refusal stops the import and nothing is retried automatically. */
+async function bulkCommitSql() {
+  const s=bulkContactUpdate,preview=s.preview,creates=preview.creates||[];
+  if(s.busy||!(preview.items.length||creates.length))return;
+  if(!confirm("Modifier "+preview.items.length+" fiches et créer "+creates.length+" nouveaux contacts ? Cette opération modifie la base."))return;
+  const ops=[...preview.items.map(item=>({item})),...creates.map(entry=>({entry}))];
+  let updated=0,created=0,failure="";
+  s.busy=true;s.error="";s.lastResult="";
+  try{
+    for(let i=0;i<ops.length;i+=200){
+      s.progress="Enregistrement vérifié : "+i+" / "+ops.length+" fiches";renderAdmin();
+      const part=ops.slice(i,i+200);
+      const items=part.filter(op=>op.item).map(({item})=>{
+        const sql=preview.contactIndex.get(item.id)?._sql;
+        if(!sql)throw new Error("Fiche introuvable dans la prévisualisation.");
+        const changes={...item.changes};delete changes.tags;
+        return {ordinal:sql.ordinal,revision:sql.revision,changes};
+      });
+      const data=await sqlScreenBulk({action:"bulk-update",mode:preview.mode,items,creates:part.filter(op=>op.entry).map(({entry})=>({row:entry.row,fields:bulkSqlCreateFields(entry.contact)}))});
+      if(data.replayed){updated+=items.length;created+=part.length-items.length;}
+      else {updated+=Number(data.updated)||0;created+=Number(data.created)||0;}
+    }
+  }catch(error){failure=error?.message||"Enregistrement impossible.";}
+  s.busy=false;s.progress="";s.preview=null;s.ambiguityResolutions={};
+  const done=updated+" fiche(s) mise(s) à jour et "+created+" fiche(s) créée(s), vérifiées en SQL";
+  if(failure)s.error="Import arrêté : "+failure+(updated+created?" "+done+" avant l’arrêt.":" Aucune fiche enregistrée.")+" Relancez la prévisualisation : les lignes déjà enregistrées apparaîtront inchangées.";
+  else {s.lastResult=done+".";showToast(s.lastResult);}
+  try{await sqlScreenAfterBulk();}catch(error){console.error(error);}
+  renderAdmin();
 }
 async function bulkCommit() {
   const s=bulkContactUpdate,preview=s.preview;
+  if(preview?.sqlExcel)return bulkCommitSql();
   if(s.busy||!(preview?.items.length||(preview?.creates||[]).length))return;
   if(!confirm("Modifier "+preview.items.length+" fiches et créer "+(preview.creates||[]).length+" nouveaux contacts ? Cette opération modifie la base."))return;
   const current=new Map(adminState.localContacts.map(contact=>[contact.id,contact]));
@@ -558,6 +598,15 @@ if(typeof document!=="undefined"){
       try{
         await bulkPreviewYield("Préparation de la prévisualisation…");
         if(!s.rows.length)throw new Error("Chargez un fichier d'abord.");
+        if(sqlContactScreen.active){
+          const labels=bulkImportKeywordSelection(s.importTagIds,s.importTagNew);
+          const prebuilt=await sqlScreenExcelIndex(s.rows,s.mapping,s.matchMode,s.scope,s.listId,bulkPreviewYield);
+          if(!prebuilt.scopeCount&&!s.createMissing)throw new Error("Le périmètre choisi ne contient aucun contact.");
+          const candidate=await bulkEvaluateExcelProgressive(s.rows,s.mapping,s.matchMode,[],{createMissing:s.createMissing,allowKeywords:labels.length>0,policies:s.columnPolicies,resolutions:s.ambiguityResolutions,prebuilt});
+          await bulkPreviewYield("Application des mots-clés…");
+          s.preview={...bulkApplyImportKeywords({...candidate,contactIndex:prebuilt.contacts},labels),sqlExcel:true,mode:s.matchMode};
+          return;
+        }
         const contacts=bulkScopeContacts(s.scope,s.listId);
         if(!contacts.length&&!s.createMissing)throw new Error("Le périmètre choisi ne contient aucun contact.");
         const labels=bulkImportKeywordSelection(s.importTagIds,s.importTagNew);
