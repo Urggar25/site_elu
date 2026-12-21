@@ -2,7 +2,7 @@ const STORAGE_KEY = "emeric-salmon-site-v3";
 const SESSION_KEY = "emeric-salmon-current-user";
 const ADMIN_STORAGE_KEY = "emeric-salmon-admin-v2";
 const LEGACY_STORAGE_KEYS = ["emeric-sallmon-site-v3", "emeric-salmon-site-v2", "emeric-salmon-admin-v1"];
-const ASSET_VERSION = "20261209-search-light-v2";
+const ASSET_VERSION = "20261221-mail-composer-v1";
 const API_BASE = "api";
 const EVENT_PHOTO_FOLDER_ID = "photos-evenements";
 const IS_LOCAL_MODE = ["localhost", "127.0.0.1", ""].includes(window.location.hostname) || window.location.protocol === "file:";
@@ -3104,11 +3104,78 @@ function localIcon(name) {
 }
 
 
+function normalizeMailBlocks(items, fallback = "") {
+  const blocks = Array.isArray(items) ? items.slice(0, 24).filter(block => block && typeof block === "object").map(block => {
+    if (block.type === "image" && /^[a-f0-9]{32}$/.test(String(block.id))) return { type: "image", id: String(block.id), alt: String(block.alt || "").slice(0, 200), link: String(block.link || "").slice(0, 2048) };
+    if (block.type === "text") return { type: "text", text: String(block.text || "").slice(0, 20000) };
+    return null;
+  }).filter(Boolean) : [];
+  return blocks.length ? blocks : [{ type: "text", text: String(fallback || "") }];
+}
+function mailBlockImageUrl(id) {
+  return `${API_BASE}/mail_campaigns.php?action=image&id=${encodeURIComponent(id)}`;
+}
+function validMailBlockLink(value) {
+  if (!value) return true;
+  try { const url = new URL(value); return /^https?:$/.test(url.protocol) && !url.username && !url.password && !/[\x00-\x20\x7f]/.test(value); } catch { return false; }
+}
+function mailBlockRow(block) {
+  return `<div class="mail-block" data-mail-block="${attr(block.type)}" ${block.type === "image" ? `data-image-id="${attr(block.id)}"` : ""}>
+    <div class="mail-block-header"><strong>${block.type === "text" ? "Texte" : "Image"}</strong><div><button type="button" class="secondary-action compact" data-mail-block-move="up" aria-label="Monter le bloc">↑</button><button type="button" class="secondary-action compact" data-mail-block-move="down" aria-label="Descendre le bloc">↓</button><button type="button" class="secondary-action compact danger" data-mail-block-remove aria-label="Supprimer le bloc">×</button></div></div>
+    ${block.type === "text" ? `<textarea data-mail-block-text rows="5" maxlength="20000" placeholder="Votre message...">${text(block.text)}</textarea>` : `<img class="mail-block-thumb" src="${attr(mailBlockImageUrl(block.id))}" alt="${attr(block.alt)}"><label>Texte alternatif<input data-mail-block-alt maxlength="200" value="${attr(block.alt)}" placeholder="Décrivez l’image"></label><label>Lien sur l'image (facultatif)<input type="url" data-mail-block-link maxlength="2048" value="${attr(block.link)}" placeholder="https://…"></label>`}
+  </div>`;
+}
+function readMailEditorBlocks(form) {
+  return Array.from(form.querySelectorAll("[data-mail-block]")).map(row => row.dataset.mailBlock === "image" ? {type:"image",id:row.dataset.imageId,alt:row.querySelector("[data-mail-block-alt]").value.trim(),link:row.querySelector("[data-mail-block-link]").value.trim()} : {type:"text",text:row.querySelector("[data-mail-block-text]").value.trim()});
+}
+function mailContentPreview(blocks, subject) {
+  return `<div class="mail-preview-subject">${text(subject || "Objet du message")}</div><div class="mail-message-preview">${blocks.map(block => block.type === "image" ? `<figure><img src="${attr(mailBlockImageUrl(block.id))}" alt="${attr(block.alt)}">${block.link && validMailBlockLink(block.link) ? `<figcaption>Lien : ${text(block.link)}</figcaption>` : ""}</figure>` : `<p>${text(block.text).replace(/\r?\n/g,"<br>")}</p>`).join("")}<footer>Pour ne plus recevoir ces messages : <u>se désinscrire</u>.</footer></div>`;
+}
+function updateMailTemplatePreview(form) {
+  const target = form.querySelector("[data-mail-content-preview]");
+  if (target) target.innerHTML = mailContentPreview(readMailEditorBlocks(form), form.elements.subject.value);
+}
+function addMailBlock(form, block) {
+  const list = form.querySelector("[data-mail-block-list]");
+  if (list.children.length >= 24) { showToast("24 blocs maximum."); return; }
+  list.insertAdjacentHTML("beforeend",mailBlockRow(block)); updateMailTemplatePreview(form);
+}
+async function uploadMailBlock(form, file) {
+  if (!file) return;
+  if (file.size > 2097152 || !["image/png","image/jpeg","image/gif"].includes(file.type)) { showToast("Choisissez un JPG, PNG ou GIF de moins de 2 Mo."); return; }
+  if (form.querySelectorAll('[data-mail-block="image"]').length >= 8 || form.querySelectorAll('[data-mail-block]').length >= 24) { showToast("8 images et 24 blocs maximum."); return; }
+  const picker = form.querySelector("[data-mail-image-file]");
+  const uploadLabel = form.querySelector("[data-mail-upload-label]");
+  picker.disabled = true; if (uploadLabel) uploadLabel.textContent = "Importation…";
+  try {
+    const data = await fileToDataUrl(file);
+    const result = await mailCampaignRequest("upload-image", {content:data.split(",")[1]});
+    if (form.isConnected) addMailBlock(form,{type:"image",id:result.image.id,alt:"",link:""});
+  } catch (error) { showToast(error.message || "Importation impossible."); }
+  finally { picker.disabled = false; picker.value = ""; if (uploadLabel) uploadLabel.textContent = "Ajouter une image"; }
+}
+function mailCampaignReportMarkup(item) {
+  const report = mailCampaignUI.reports?.[item.id];
+  if (!report) return "";
+  if (report.loading) return `<p class="mail-helper">Chargement du rapport…</p>`;
+  if (!report.available) return `<p class="mail-helper">${text(report.reason || "Rapport indisponible.")}</p>`;
+  const m = report.metrics || {};
+  const values = [["Acceptés par Brevo",m.requests],["Remis",m.delivered],["Ouvertures uniques",m.uniqueOpens],["Rebonds définitifs",m.hardBounces],["Rebonds temporaires",m.softBounces],["Plaintes spam",m.spamReports],["Bloqués",m.blocked],["Adresses invalides",m.invalid],["Désinscriptions",m.unsubscribed]];
+  return `<div class="mail-stat-grid">${values.map(([label,value])=>`<div><small>${text(label)}</small><strong>${value == null ? "—" : Number(value).toLocaleString("fr-FR")}</strong></div>`).join("")}</div><p class="mail-helper">Rapport Brevo sur les 90 derniers jours. Remis = accepté par le serveur destinataire, pas nécessairement dans la boîte principale. Plaintes spam ≠ classement en indésirables. ${m.uniqueOpens == null ? "Mesure d’ouverture désactivée ou non disponible." : "Les ouvertures sont indicatives (images bloquées ou chargement automatique)."}</p>`;
+}
+async function loadMailCampaignReport(id) {
+  mailCampaignUI.reports ||= {};
+  mailCampaignUI.reports[id] = { loading:true }; renderAdmin();
+  try { const result = await apiJson(`mail_campaigns.php?action=report&id=${encodeURIComponent(id)}`); mailCampaignUI.reports[id] = result.report; }
+  catch (error) { mailCampaignUI.reports[id] = {available:false,reason:error.message}; }
+  if (activeAdminSection === "mail-campaigns") renderAdmin();
+}
+
 function normalizeMailTemplates(items) {
   return (Array.isArray(items) ? items : []).filter((item) => item && typeof item === "object" && item.id).map((item) => ({
     id: String(item.id), title: String(item.title || "").slice(0, 150),
     subject: String(item.subject || "").slice(0, 250),
-    body: String(item.body || "").slice(0, 20000),
+    body: String(item.body || "").slice(0, 20000), blocks: normalizeMailBlocks(item.blocks, item.body),
     createdAt: String(item.createdAt || ""), updatedAt: String(item.updatedAt || "")
   }));
 }
@@ -3126,7 +3193,7 @@ function renderMailTemplates() {
       <h3>${selected ? "Modifier le modèle" : "Créer un modèle"}</h3>
       <label>Nom du modèle<input name="title" required maxlength="150" value="${attr(selected?.title || "")}" placeholder="Ex. Invitation réunion publique" /></label>
       <label>Objet de l'email<input name="subject" required maxlength="250" value="${attr(selected?.subject || "")}" /></label>
-      <label>Contenu du mail<textarea name="body" required rows="13" maxlength="20000" placeholder="Bonjour {{prenom}}, ...">${text(selected?.body || "")}</textarea></label>
+      <div class="mail-composer"><div><h4>Contenu du mail</h4><div class="mail-block-list" data-mail-block-list>${normalizeMailBlocks(selected?.blocks,selected?.body).map(mailBlockRow).join("")}</div><div class="mail-editor-actions"><button class="secondary-action" type="button" data-mail-add-text>+ Texte</button><label class="secondary-action mail-upload-button"><span data-mail-upload-label>Ajouter une image</span><input type="file" data-mail-image-file accept="image/png,image/jpeg,image/gif"></label></div><p class="mail-helper">Images JPG, PNG, GIF : 2 Mo chacune, 8 maximum. Les images du mail sont accessibles publiquement par leur lien ; ne joignez pas de contenu confidentiel.</p></div><div class="mail-preview-pane"><h4>Aperçu du mail</h4><div data-mail-content-preview>${mailContentPreview(normalizeMailBlocks(selected?.blocks,selected?.body),selected?.subject)}</div></div></div>
       <div class="mail-editor-actions"><button class="primary-action" type="submit">Enregistrer le modèle</button>
       ${selected ? `<button class="secondary-action danger" type="button" data-mail-template-delete="${attr(selected.id)}">Supprimer</button>` : ""}</div>
     </form></div>
@@ -3136,14 +3203,17 @@ function saveMailTemplate(form) {
   const data = new FormData(form);
   const title = String(data.get("title") || "").trim();
   const subject = String(data.get("subject") || "").trim();
-  const body = String(data.get("body") || "").trim();
-  if (!title || !subject || !body) { showToast("Renseignez le nom, l'objet et le contenu."); return; }
+  const blocks = readMailEditorBlocks(form).filter(block => block.type !== "text" || block.text);
+  if (form.querySelector("[data-mail-image-file]")?.disabled) { showToast("Attendez la fin de l’importation."); return; }
+  if (blocks.some(block => block.type === "image" && !validMailBlockLink(block.link))) { showToast("Un lien image est invalide."); return; }
+  const body = blocks.map(block => block.type === "text" ? block.text : [block.alt,block.link].filter(Boolean).join("\n")).join("\n\n");
+  if (!title || !subject || !blocks.length) { showToast("Renseignez le nom, l'objet et le contenu."); return; }
   const previous = normalizeMailTemplates(adminState.mailTemplates);
   const existing = previous.find((entry) => entry.id === form.dataset.mailTemplateSave);
   const now = new Date().toISOString();
   const item = {
     id: existing?.id || crypto.randomUUID(), title: title.slice(0, 150), subject: subject.slice(0, 250),
-    body: body.slice(0, 20000), createdAt: existing?.createdAt || now, updatedAt: now
+    body: body.slice(0, 20000), blocks, createdAt: existing?.createdAt || now, updatedAt: now
   };
   adminState.mailTemplates = existing ? previous.map((entry) => entry.id === existing.id ? item : entry) : [item, ...previous];
   adminFilters.mailTemplateId = item.id;
@@ -3220,8 +3290,10 @@ function renderMailCampaigns() {
     </form>
     ${mailCampaignUI.message ? `<p class="mail-action-message" role="status">${text(mailCampaignUI.message)}</p>` : ""}
     <section class="mail-campaign-history"><h3>Historique des campagnes</h3>
-      ${mailCampaignUI.history.map((item) => `<div class="mail-history-item"><div><strong>${text(item.title)}</strong><small>${text(formatDate(item.created_at))} · ${text(item.sender_email)} · ${Number(item.sent || 0)} envoyé(s), ${Number(item.simulated || 0) ? `${Number(item.simulated)} simulé(s), ` : ""}${Number(item.failed || 0)} échec(s), ${Number(item.pending || 0)} en attente</small></div>
+      ${mailCampaignUI.history.map((item) => `<div class="mail-history-item"><div><strong>${text(item.title)}</strong><small>${text(formatDate(item.created_at))} · ${text(item.sender_email)} · ${Number(item.sent || 0)} accepté(s) par Brevo, ${Number(item.processing || 0) ? `${Number(item.processing)} en cours ou résultat indéterminé, ` : ""}${Number(item.simulated || 0) ? `${Number(item.simulated)} simulé(s), ` : ""}${Number(item.failed || 0)} échec(s), ${Number(item.pending || 0)} en attente</small></div>
         ${Number(item.pending || 0) > 0 && item.status !== "cancelled" ? `<button class="secondary-action compact" type="button" data-mail-resume="${attr(item.id)}" ${mailCampaignUI.busy ? "disabled" : ""}>Reprendre l'envoi</button>` : ""}
+        <button class="secondary-action compact" type="button" data-mail-report="${attr(item.id)}">Statistiques</button>
+        ${mailCampaignReportMarkup(item)}
       </div>`).join("") || empty("Aucune campagne.")}
     </section>
   </section>`;
@@ -3260,7 +3332,7 @@ async function sendMailCampaign() {
   if (!confirm(`Confirmer l'envoi individuel à ${mailCampaignUI.preview.total} destinataire(s) éligible(s) ?`)) return;
   mailCampaignUI.busy = true; mailCampaignUI.message = "Préparation de la campagne…"; renderAdmin();
   try {
-    const result = await mailCampaignRequest("prepare", values);
+    const result = await mailCampaignRequest("prepare", {...values,expectedTotal: Number(mailCampaignUI.preview.total)});
     mailCampaignUI.preview = null;
     mailCampaignUI.activeId = result.campaign.id;
     await dispatchMailCampaign(result.campaign.id);
@@ -9827,6 +9899,16 @@ document.addEventListener("click", async (event) => {
   if (mailTemplateSelect) { adminFilters.mailTemplateId = mailTemplateSelect.dataset.mailTemplateSelect; renderAdmin(); return; }
   const mailTemplateDelete = event.target.closest("[data-mail-template-delete]");
   if (mailTemplateDelete) { deleteMailTemplate(mailTemplateDelete.dataset.mailTemplateDelete); return; }
+  const mailBlockButton = event.target.closest("[data-mail-block-remove], [data-mail-block-move], [data-mail-add-text]");
+  if (mailBlockButton) {
+    const editor = mailBlockButton.closest("[data-mail-template-save]"); const block = mailBlockButton.closest("[data-mail-block]");
+    if (mailBlockButton.hasAttribute("data-mail-add-text")) addMailBlock(editor,{type:"text",text:""});
+    else if (mailBlockButton.hasAttribute("data-mail-block-remove")) block.remove();
+    else if (mailBlockButton.dataset.mailBlockMove === "up" && block.previousElementSibling) block.parentNode.insertBefore(block,block.previousElementSibling);
+    else if (mailBlockButton.dataset.mailBlockMove === "down" && block.nextElementSibling) block.parentNode.insertBefore(block.nextElementSibling,block);
+    updateMailTemplatePreview(editor); return;
+  }
+  const reportButton = event.target.closest("[data-mail-report]"); if (reportButton) { await loadMailCampaignReport(reportButton.dataset.mailReport); return; }
   if (event.target.closest("[data-mail-refresh]")) { await loadMailCampaignOverview(); return; }
   if (event.target.closest("[data-mail-preview]")) { await previewMailCampaign(); return; }
   if (event.target.closest("[data-mail-send]")) { await sendMailCampaign(); return; }
@@ -10583,6 +10665,7 @@ document.addEventListener("change", (event) => {
     return;
   }
 
+  if (event.target.matches("[data-mail-image-file]")) { void uploadMailBlock(event.target.closest("[data-mail-template-save]"),event.target.files?.[0]); return; }
   if (event.target.matches('[data-mail-campaign-form] select')) { mailCampaignUI.preview = null; mailCampaignUI.searchId = String(document.querySelector('[data-mail-campaign-form] select[name="searchId"]')?.value || ""); mailCampaignUI.templateId = String(document.querySelector('[data-mail-campaign-form] select[name="templateId"]')?.value || ""); mailCampaignUI.consentConfirmed = Boolean(document.querySelector('[data-mail-campaign-form] input[name="consentConfirmed"]')?.checked); renderAdmin(); return; }
   if (event.target.matches('[data-mail-campaign-form] input[name="consentConfirmed"]')) { mailCampaignUI.consentConfirmed = event.target.checked; return; }
   beginAdminMutationSnapshot();
@@ -10802,3 +10885,5 @@ loadPublicStateFromApi().finally(() => {
   startStateSynchronization();
 });
 loadCommunesMap();
+
+document.addEventListener("input", event => { const editor = event.target.closest?.("[data-mail-template-save]"); if (editor) updateMailTemplatePreview(editor); });

@@ -78,3 +78,5 @@ Incident : la création de dossiers décès a dépassé la limite PHP de 2 Gio a
 - Les projections persistantes SQL sont calculées depuis payload, sans écriture manuelle. Vérifier leur présence avant utilisation et conserver les anciens critères en secours. Les recherches contient restent des sous-chaînes, pas des préfixes.
 
 - Recherche rapide : une table dérivée étroite est maintenue par triggers transactionnels sur toutes les écritures contacts. Ne l'utiliser que si le marqueur de vérification existe et que les filtres sont compatibles. Ne jamais modifier les résultats pour accélérer une recherche. Comparer les fiches décodées par valeur, pas par identité d'objet PHP. Valider MariaDB avant fusion.
+
+- Pour les modèles d’emails enrichis, garder les images dans une table dédiée et les blocs en données structurées (jamais de HTML utilisateur arbitraire). Les rapports d’envoi sont agrégés par étiquette aléatoire dédiée, sans événements d'ouverture nominatifs ; la mesure d'ouverture reste désactivée par défaut. Ne pas confondre réception, remise, lecture et plainte spam.

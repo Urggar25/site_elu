@@ -1,0 +1,12 @@
+const fs=require('node:fs');const vm=require('node:vm');const assert=require('node:assert/strict');
+const source=fs.readFileSync('app.js','utf8');const start=source.indexOf('function normalizeMailBlocks('),end=source.indexOf('function renderMailTemplates(',start);assert.ok(start>0&&end>start);
+const escape=value=>String(value??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+const sandbox={URL,API_BASE:'api',text:escape,attr:escape};vm.createContext(sandbox);vm.runInContext(source.slice(start,end),sandbox);
+assert.equal(sandbox.normalizeMailTemplates([{id:'legacy',body:'Bonjour'}])[0].blocks[0].text,'Bonjour');
+const id='a'.repeat(32),blocks=[{type:'text',text:'Bonjour <html>'},{type:'image',id,alt:'image',link:'https://example.test/a?x=1&y=2'}];
+assert.equal(sandbox.normalizeMailTemplates([{id:'modern',blocks}])[0].blocks.length,2);
+assert.equal(sandbox.validMailBlockLink('javascript:alert(1)'),false);assert.equal(sandbox.validMailBlockLink('https://example.test'),true);
+assert.ok(sandbox.mailContentPreview(blocks,'Objet <x>').includes('&lt;html&gt;'));
+assert.ok(sandbox.mailBlockRow(blocks[1]).includes(`data-image-id="${id}"`));
+assert.ok(sandbox.mailContentPreview(blocks,'Objet').includes('se désinscrire'));
+console.log('Mail editor: OK');
