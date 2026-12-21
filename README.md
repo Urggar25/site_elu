@@ -114,3 +114,19 @@ Ce système ne remplace pas une politique de protection des données, de durée
 de conservation, ni le suivi des preuves de consentement. Les messages marqués
 « processing » lors d'une interruption serveur ne sont pas automatiquement
 réémis, afin d'éviter les doublons : contrôler leur statut chez le prestataire.
+
+## Modèles enrichis et rapports Brevo
+
+Le module existant « Modèles de mails » permet désormais de créer des blocs de texte et d'images dans un ordre modifiable, avec un lien HTTP(S) facultatif par image. Les fichiers sont stockés dans `mail_campaign_images` ; les images partagées ont une URL publique stable, commune à tous les destinataires. Ne pas importer de document confidentiel ou d'image comportant des métadonnées sensibles. Les campagnes préparées conservent une copie du modèle dans `mail_campaign_content`, indépendante des modifications ultérieures du modèle. La version texte et le lien de désinscription sont conservés.
+
+### Configuration privée de l'hébergement
+
+Dans `api/db.php` (jamais dans Git), définir `BREVO_API_KEY`, `CAMPAIGN_FROM_EMAIL`, `CAMPAIGN_FROM_NAME`, `SITE_PUBLIC_URL` (URL HTTPS réelle du site). Vérifier l'adresse expéditrice et l'authentification du domaine chez Brevo. Les tables nouvelles sont créées au premier accès autorisé au module comme les tables historiques. Les limites existantes (250 destinataires admissibles par envoi, 1 000 préparés/jour/compte) restent en vigueur : adresse opt-in explicite, déduplication et suppression des désinscrits côté serveur. Les recherches sauvegardées sont résolues par le moteur SQL existant.
+
+Avant tout envoi réel, vérifier auprès du prestataire le paramétrage du suivi : désactiver le suivi nominatif et les pixels/liens de traçage pour les destinataires qui n'ont pas donné de consentement spécifique lorsque celui-ci est exigé. Le site ne crée aucun pixel ni lien de suivi, ne collecte pas les événements individuels. Seuls les rapports agrégés sont consultés avec une étiquette aléatoire dédiée par campagne. L'option privée `CAMPAIGN_AGGREGATE_OPEN_REPORTING` est absente/false par défaut : ne la passer à true que si le dispositif d'ouverture a été validé, le consentement spécifique des destinataires recueilli lorsqu'il est nécessaire et les conditions du prestataire vérifiées. Ceci ne configure pas Brevo ni ne recueille le consentement. Voir https://www.cnil.fr/sites/cnil/files/2026-04/recommandation-pixels_de_suivi.pdf.
+
+Les statistiques Brevo distinguent les demandes d'envoi, remises, rebonds définitifs/temporaires, blocages, adresses invalides, plaintes spam et désinscriptions ; les ouvertures uniques sont facultatives. Une remise ne garantit pas l'arrivée en boîte principale, une plainte spam n'est pas un classement automatique dans les indésirables, et une ouverture détectée ne signifie pas nécessairement une lecture. Les rapports sont limités aux 90 derniers jours et non disponibles pour les campagnes historiques sans étiquette. Aucun message n'est envoyé sur une base de recette suffixée `_migration`.
+
+### Vérifications avant production
+
+Sur une base de recette : enregistrer un modèle avec texte, image simple et image cliquable, le recharger, préparer une liste de contacts de test consentants après aperçu, vérifier le rendu HTML et le texte de secours, puis simuler l'envoi. Vérifier également l'exclusion des désinscrits et des doublons, les images trop volumineuses ou non supportées, les liens non HTTP(S), la permission collaborateur et une erreur réseau. Tester ensuite chez Brevo avec une adresse de test appartenant à l'équipe et le rapport agrégé, avant les envois réels.
